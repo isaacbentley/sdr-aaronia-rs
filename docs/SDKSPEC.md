@@ -595,6 +595,35 @@ TX center, span and gain must read back correctly. Unified ECO iqreceiver
 retunes from above 8 MHz down to 8 MHz or lower reopen the selected device.
 No automatic global reset is issued.
 
+### Receiver offset, sweep timing and instrument health
+
+An explicit `spectranv6eco/iqtransceiver` receive open places the RF center
+half the planned IQ sample rate plus 1 MHz above the demodulator when the
+full translated band fits inside the RF span. It tries the lower side at
+the upper tuning limit and aligns the centers if neither side fits.
+The demodulator retains the requested center. The calculation runs again
+when tuning or changing span. This follows the [ECO measurements in OnAir
+#985](https://github.com/adswill/OnAir-SDR/pull/985) and needs verification
+on the target hardware. The normal IQ receiver does not switch modes.
+
+`NativeSdkSource::instrument_health()` returns counters since the most
+recent open. `SpectranSource::instrument_health()` returns the same snapshot
+for an open native source and `None` elsewhere. The signed
+`receiver_offset_hz` is RF center minus demodulator center. USB SuperSpeed
+is available after `open_ready_device`. Packet warnings do not measure the
+number of samples lost. A startup time boundary is excluded from the
+discontinuity count. Accuracy warnings have their own total and current
+consecutive count. Inspect the calibration and reference clock before
+drawing conclusions about absolute power.
+
+In `sweepsa`, use `device_capabilities()?.sweep_limits_hz()` for the
+outer frequency bounds reported by the two sweep endpoint controls.
+They can differ from IQ center limits. After `read_spectra`, the mean frame
+period from the two packet timestamps is available in
+`last_sweep_period_s()`. Invalid intervals return `None`. Non-finite dBm
+bins retain their positions as negative infinity. Exclude them from
+averages and visit counts. `invalid_spectrum_bins` counts those bins.
+
 ### USB pipe is FPGA-fixed at f32
 
 Per the official Aaronia forum thread "Receiving data in reduced format"

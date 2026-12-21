@@ -32,6 +32,9 @@ mod sync_guide {}
 #[cfg_attr(docsrs, doc(cfg(feature = "ffi")))]
 pub mod c_api;
 pub mod capabilities;
+pub mod instrument;
+/// Version of the driver linked into this build, for capture provenance.
+pub const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "file")]
 #[cfg_attr(docsrs, doc(cfg(feature = "file")))]
 pub mod decompression;

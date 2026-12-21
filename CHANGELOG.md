@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Native spectra represent missing bins as negative infinity. A missing measurement can no longer become a 0 dBm peak.
+- Expose sweep frequency bounds, mean time per spectrum, USB SuperSpeed status, packet warning counts and the applied ECO receiver offset.
+- Automatically separate the RF and demodulator centers on explicit ECO receive-only transceiver opens when the band fits. Keep TX off.
+- Expose `DRIVER_VERSION` for capture metadata.
+
 ## [v0.16.1] - 2026-12-21
 
 - This release includes the [v0.16.0 native SDK changes](https://github.com/isaacbentley/sdr-aaronia-rs/blob/v0.16.1/CHANGELOG.md#v0160---2026-12-21), including ultra-fast hardware sweeps, ECO DC correction and fixes for device selection, HF tuning and TX bandwidth. The dependency check stopped the v0.16.0 release before publication.

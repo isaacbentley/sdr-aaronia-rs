@@ -6,6 +6,8 @@ static LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One queued IQ packet for the fake `GetPacket`/`ConsumePackets`.
 struct FakePacket {
+    flags: u64,
+    times: (f64, f64),
     start_frequency: f64,
     step_frequency: f64,
     span_frequency: f64,
@@ -22,6 +24,8 @@ impl FakePacket {
     /// geometry of a `span` centred on `center`.
     fn iq(center: f64, span: f64, stride: i64, samples: usize, value: f32) -> Self {
         Self {
+            flags: 0,
+            times: (0., 0.),
             start_frequency: center - span / 2.0,
             step_frequency: span,
             span_frequency: span,
@@ -306,6 +310,7 @@ unsafe extern "C" fn mock_config_get_info(
     }
     unsafe {
         let (min, max) = match path_of(_config).as_str() {
+            "main/startfreq" | "main/stopfreq" => (9e3, 8e9),
             "main/centerfreq" | "main/centerfreqrx" | "main/demodcenterfreq" => (22e6, 8e9),
             "main/spanfreq" | "main/demodspanfreq" => (1.0, 200e6),
             "calibration/SpectranV6EcoDCFastOffset1/frequency" => (1000.0, 400e3),
@@ -368,6 +373,9 @@ unsafe extern "C" fn mock_get_packet(
         // The floats stay in the queue, unmoved, until consumed: the
         // same lifetime the SDK gives a packet's buffer.
         unsafe {
+            (*packet).flags = head.flags;
+            (*packet).start_time = head.times.0;
+            (*packet).end_time = head.times.1;
             (*packet).start_frequency = head.start_frequency;
             (*packet).step_frequency = head.step_frequency;
             (*packet).span_frequency = head.span_frequency;
@@ -955,12 +963,23 @@ fn eco_transceiver_uses_separate_rf_and_demodulator_settings() {
     unsafe {
         sdk.configure_iq_receiver(100e6, 3e6, -20.0, None).unwrap();
         assert_eq!(last_value("device/transmittermode").as_deref(), Some("Off"));
-        for key in ["main/demodcenterfreq", "main/centerfreqrx"] {
-            assert_eq!(last_value(key).as_deref(), Some("100000000"));
-        }
+        assert_eq!(
+            last_value("main/demodcenterfreq").as_deref(),
+            Some("100000000")
+        );
+        assert_eq!(
+            last_value("main/centerfreqrx").as_deref(),
+            Some("102500000")
+        );
+        assert_eq!(sdk.instrument_health().receiver_offset_hz, Some(2.5e6));
         assert_eq!(last_value("main/spanfreq").as_deref(), Some("20000000"));
         assert_eq!(last_value("main/demodspanfreq").as_deref(), Some("2000000"));
         assert_eq!(sdk.set_rf_span_hz(31e6).unwrap(), 31e6);
+        assert_eq!(
+            last_value("main/centerfreqrx").as_deref(),
+            Some("100000000")
+        );
+        assert_eq!(sdk.instrument_health().receiver_offset_hz, Some(0.));
         assert_eq!(last_value("main/spanfreq").as_deref(), Some("31000000"));
     }
 }
@@ -1007,6 +1026,7 @@ fn ready_open_refuses_a_busy_unit_and_opens_the_selected_serial() {
         assert!(last_open_serial().is_none());
         info.active = 0;
         sdk.open_ready_device(mode, &info).unwrap();
+        assert_eq!(sdk.instrument_health().usb_superspeed, Some(true));
         assert_eq!(last_open_serial().as_deref(), Some("X"));
     }
 }
@@ -1042,4 +1062,33 @@ fn dc_keep_restores_original_width_and_bypass_and_sweep_is_opt_in() {
         MISSING_CONFIG.with(|m| m.borrow_mut().push("main/fsweep"));
         assert!(sdk.set_sweep_speed(SweepSpeed::UltraFast).is_err());
     }
+}
+
+#[test]
+fn sweep_reports_its_own_limits_and_preserves_invalid_bin_positions() {
+    let _guard = reset(&[]);
+    CONFIG_AVAILABLE.set(true);
+    let mut sdk = source(true, true);
+    sdk.open_mode = Some(DeviceOpenMode::EcoSweepsa);
+    let caps = unsafe { sdk.device_capabilities() }.unwrap();
+    assert_eq!(caps.sweep_limits_hz(), Some((9e3, 8e9)));
+    let mut packet = FakePacket::iq(500e6, 1e6, 3, 2, -93.);
+    packet.flags = tx_flags::WARN_INACCURATE;
+    packet.times = (2., 2.5);
+    packet.floats[1] = f32::NAN;
+    packet.floats[3] = f32::INFINITY;
+    queue(packet);
+    let mut bins = Vec::new();
+    let meta = unsafe { sdk.read_spectra(&mut bins) }.unwrap().unwrap();
+    assert_eq!(meta.frames, 2);
+    assert_eq!(
+        bins,
+        [-93., f32::NEG_INFINITY, -93., f32::NEG_INFINITY, -93., -93.]
+    );
+    assert_eq!(sdk.last_sweep_period_s(), Some(0.25));
+    assert_eq!(sdk.instrument_health().inaccurate_packets, 1);
+    assert!(!sdk.take_overrun());
+    assert_eq!(sdk.instrument_health().invalid_spectrum_bins, 2);
+    assert_eq!(sdk.instrument_health().packets, 1);
+    assert_eq!(queued(), 0);
 }
