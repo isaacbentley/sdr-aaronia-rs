@@ -643,6 +643,21 @@ pub struct SpectranSource {
 }
 
 impl SpectranSource {
+    /// Snapshot of the open native receiver's packet warnings and RF offset.
+    pub fn instrument_health(&self) -> Option<crate::instrument::InstrumentHealth> {
+        #[cfg(all(
+            feature = "native-sdk",
+            any(target_os = "windows", target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        if let Some(source) = &self.native_source
+            && source.is_device_open()
+        {
+            return Some(source.instrument_health());
+        }
+        None
+    }
+
     /// The latest GPS time in nanoseconds since the Unix epoch, if valid
     /// and available.
     ///

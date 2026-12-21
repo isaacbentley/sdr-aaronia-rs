@@ -738,11 +738,12 @@ async fn spectra_stream_delivers_coherent_frames() {
         "the span ends at {end_hz} Hz, past the device's range -- bins and spacing disagree"
     );
     assert!(
-        bins.iter().all(|v| v.is_finite()),
-        "every bin must be a finite value"
+        bins.iter()
+            .all(|v| v.is_finite() || *v == f32::NEG_INFINITY),
+        "missing spectrum levels must be represented by negative infinity"
     );
     assert!(
-        bins.iter().any(|v| *v != 0.0),
-        "an all-zero spectrum means the packet was not decoded"
+        bins.iter().any(|v| v.is_finite() && *v != 0.0),
+        "expected at least one valid nonzero spectrum level"
     );
 }

@@ -51,6 +51,9 @@ pub struct DeviceCapabilities {
     pub version: Option<String>,
     /// Bounds on `centerfreq0`, in Hz.
     pub center_frequency_hz: Option<ValueRange>,
+    /// Native sweep endpoint bounds, independent of IQ center limits.
+    pub sweep_start_hz: Option<ValueRange>,
+    pub sweep_stop_hz: Option<ValueRange>,
     /// Bounds on `reflevel0`, in dBm.
     pub reference_level_dbm: Option<ValueRange>,
     /// How many rungs `decimation0` offers — `"Full,1 / 2,…"` counted,
@@ -178,6 +181,17 @@ impl ValueRange {
 }
 
 impl DeviceCapabilities {
+    /// Outer sweep limits, only when both endpoints are meaningful.
+    pub fn sweep_limits_hz(&self) -> Option<(f64, f64)> {
+        let (start, stop) = (self.sweep_start_hz?, self.sweep_stop_hz?);
+        (start.min >= 0.
+            && start.min < start.max
+            && stop.min >= 0.
+            && stop.min < stop.max
+            && start.min < stop.max)
+            .then_some((start.min, stop.max))
+    }
+
     /// Versioned capability JSON for bindings. Unknown fields serialize as null.
     #[cfg(feature = "http")]
     pub fn to_json(&self) -> crate::Result<String> {

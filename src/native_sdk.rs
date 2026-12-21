@@ -1909,6 +1909,8 @@ pub struct NativeSdkSource {
     /// inside the C++ config tree while `NativeSdkSource` remains `Sync`.
     device_query_lock: std::sync::Mutex<()>,
     original_dc: Option<(String, f64)>,
+    instrument: crate::instrument::InstrumentHealth,
+    sweep_period_s: Option<f64>,
 }
 
 /// Which of the two packet-consuming read paths a streaming session
@@ -2062,6 +2064,8 @@ impl NativeSdkSource {
             overrun_pending: false,
             last_packet_end_time_s: 0.0,
             original_dc: None,
+            instrument: Default::default(),
+            sweep_period_s: None,
             device_query_lock: std::sync::Mutex::new(()),
         }
     }
@@ -2337,6 +2341,8 @@ impl NativeSdkSource {
             self.device = Some(device);
             self.open_mode = Some(DeviceOpenMode::from_open_string(device_type));
             self.original_dc = None;
+            self.instrument = Default::default();
+            self.sweep_period_s = None;
 
             info!("Device {} opened successfully", device_type);
             Ok(())
@@ -2721,6 +2727,13 @@ impl NativeSdkSource {
                 reference_level_dbm: range("main/reflevel"),
                 ..DeviceCapabilities::default()
             };
+            if matches!(
+                self.open_mode,
+                Some(DeviceOpenMode::Sweepsa | DeviceOpenMode::EcoSweepsa)
+            ) {
+                caps.sweep_start_hz = range("main/startfreq");
+                caps.sweep_stop_hz = range("main/stopfreq");
+            }
             let mut options = |path: &str| {
                 self.client
                     .find_config(&mut device, &mut root, path)
@@ -2808,10 +2821,26 @@ impl NativeSdkSource {
             let info = self.client.get_config_info(device, &mut span)?;
             crate::stream_geometry::validate_eco_span(hz, info.min_value, info.max_value)?;
             if trx {
+                let mut demod =
+                    self.client
+                        .find_config(device, &mut root, "main/demodcenterfreq")?;
+                let center = self.client.get_config_float(device, &mut demod)?;
                 settings::set_transceiver_span(&self.client, device, &mut root, hz)?;
+                self.instrument.receiver_offset_hz = Some(settings::tune_rf_center(
+                    &self.client,
+                    device,
+                    &mut root,
+                    center,
+                    hz,
+                )?);
             }
             self.client.set_config_float(device, &mut span, hz)?;
             let applied = self.client.get_config_float(device, &mut span)?;
+            if trx && (applied - hz).abs() > 1e-6 {
+                return Err(Error::Config(format!(
+                    "requested demodulator span {hz}, device applied {applied}"
+                )));
+            }
             self.sample_buffer.clear();
             self.dual_sample_buffer.clear();
             Ok(applied)
@@ -3029,11 +3058,6 @@ impl NativeSdkSource {
                 None
             };
             if trx {
-                let mut rf_center =
-                    self.client
-                        .find_config(device, &mut root, "main/centerfreqrx")?;
-                let bounds = self.client.get_config_info(device, &mut rf_center)?;
-                settings::validate_setting("RX center", center_frequency_hz, &bounds)?;
                 if !self.stream_active {
                     // An explicit RX transceiver open must not energize the TX port.
                     let mut tx =
@@ -3042,17 +3066,24 @@ impl NativeSdkSource {
                     self.client.set_exact_string(device, &mut tx, "Off")?;
                 }
                 settings::set_transceiver_span(&self.client, device, &mut root, span_hz)?;
-                self.client.set_exact_float(
+                self.instrument.receiver_offset_hz = Some(settings::tune_rf_center(
+                    &self.client,
                     device,
-                    &mut rf_center,
+                    &mut root,
                     center_frequency_hz,
-                    "RX center",
-                )?;
+                    span_hz,
+                )?);
             }
             self.client
                 .set_exact_float(device, &mut center, center_frequency_hz, center_key)?;
             if let Some(ref mut node) = span {
-                self.client.set_config_float(device, node, span_hz)?;
+                if trx {
+                    // An adjusted width could extend past the translated RF passband.
+                    self.client
+                        .set_exact_float(device, node, span_hz, span_key)?;
+                } else {
+                    self.client.set_config_float(device, node, span_hz)?;
+                }
             }
             self.client.set_exact_float(
                 device,
@@ -3364,7 +3395,19 @@ impl NativeSdkSource {
         self.receiver_clock_hz
     }
 
+    /// Per-open warning counts and actual receiver offset. No FFI calls.
+    pub fn instrument_health(&self) -> crate::instrument::InstrumentHealth {
+        self.instrument
+    }
+
+    /// Mean frame period in the last spectrum packet on the device clock.
+    pub fn last_sweep_period_s(&self) -> Option<f64> {
+        self.sweep_period_s
+    }
+
     /// Read one packet of spectra, appending its values to `out`.
+    /// Missing bins are negative infinity. Exclude non-finite values
+    /// from statistics and keep the original bin positions.
     ///
     /// Returns `None` when no packet arrived within
     /// [`Self::READ_POLL_DEADLINE`], matching the IQ read.
@@ -3419,6 +3462,12 @@ impl NativeSdkSource {
                 return Ok(None);
             };
 
+            self.instrument.packet(
+                packet.flags & tx_flags::WARN_INACCURATE != 0,
+                packet.flags & tx_flags::WARN_OVERFLOW != 0,
+                packet.flags & tx_flags::WARN_DROPPED != 0,
+                packet.flags & tx_flags::TIME_DISCONTINUITY != 0,
+            );
             let warned = packet.flags
                 & (tx_flags::WARN_OVERFLOW
                     | tx_flags::WARN_DROPPED
@@ -3488,13 +3537,13 @@ impl NativeSdkSource {
                     )));
                 };
                 out.reserve(total);
-                let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let mut sanitize = |v| self.instrument.spectrum_bin(v);
                 if stride == 0 || stride == bins {
                     out.extend(
                         std::slice::from_raw_parts(packet.fp32, total)
                             .iter()
                             .copied()
-                            .map(sanitize),
+                            .map(&mut sanitize),
                     );
                 } else if stride > bins {
                     let span = (frames - 1)
@@ -3512,7 +3561,7 @@ impl NativeSdkSource {
                             std::slice::from_raw_parts(packet.fp32.add(frame * stride), bins)
                                 .iter()
                                 .copied()
-                                .map(sanitize),
+                                .map(&mut sanitize),
                         );
                     }
                 } else {
@@ -3520,6 +3569,8 @@ impl NativeSdkSource {
                         "spectra packet stride {stride} is smaller than its size {bins}"
                     )));
                 }
+                self.sweep_period_s =
+                    crate::instrument::sweep_period_s(packet.start_time, packet.end_time, frames);
                 Ok(Some(SpectraRead {
                     frames,
                     bins_per_frame: bins,
@@ -3793,6 +3844,12 @@ impl NativeSdkSource {
                 // than warn: at full rate this is per packet, and the
                 // consumer-visible signal is the overrun flag and drop
                 // counter, which callers already poll.
+                self.instrument.packet(
+                    packet.flags & tx_flags::WARN_INACCURATE != 0,
+                    packet.flags & tx_flags::WARN_OVERFLOW != 0,
+                    packet.flags & tx_flags::WARN_DROPPED != 0,
+                    packet.flags & tx_flags::TIME_DISCONTINUITY != 0,
+                );
                 let warned = packet.flags
                     & (tx_flags::WARN_OVERFLOW
                         | tx_flags::WARN_DROPPED
@@ -4160,6 +4217,12 @@ impl NativeSdkSource {
                 }
                 // Decode packet flags on every consumed packet, including
                 // empty metadata packets, matching `read_samples_within`.
+                self.instrument.packet(
+                    packet.flags & tx_flags::WARN_INACCURATE != 0,
+                    packet.flags & tx_flags::WARN_OVERFLOW != 0,
+                    packet.flags & tx_flags::WARN_DROPPED != 0,
+                    packet.flags & tx_flags::TIME_DISCONTINUITY != 0,
+                );
                 let warned = packet.flags
                     & (tx_flags::WARN_OVERFLOW
                         | tx_flags::WARN_DROPPED
@@ -5410,6 +5473,8 @@ mod tests {
             overrun_pending: false,
             last_packet_end_time_s: 0.0,
             original_dc: None,
+            instrument: Default::default(),
+            sweep_period_s: None,
             device_query_lock: std::sync::Mutex::new(()),
         };
 

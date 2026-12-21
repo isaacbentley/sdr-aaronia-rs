@@ -53,6 +53,31 @@ impl NativeSdkClient {
     }
 }
 
+/// Move the oscillator clear of the delivered band without moving its
+/// demodulator. Only used for explicit ECO receive-only transceiver opens.
+pub(super) unsafe fn tune_rf_center(
+    client: &NativeSdkClient,
+    device: &mut AARTSAAPI_Device,
+    root: &mut AARTSAAPI_Config,
+    center: f64,
+    width: f64,
+) -> Result<f64> {
+    unsafe {
+        let mut rf = client.find_config(device, root, "main/centerfreqrx")?;
+        let bounds = client.get_config_info(device, &mut rf)?;
+        validate_setting("RX center", center, &bounds)?;
+        let target = crate::instrument::offset_center_hz(
+            center,
+            width,
+            width.max(20e6),
+            bounds.min_value,
+            bounds.max_value,
+        );
+        client.set_exact_float(device, &mut rf, target, "RX center")?;
+        Ok(target - center)
+    }
+}
+
 /// The ECO transceiver has both an RF span (shared with TX) and a
 /// demodulator width (sets RX rate). This API only configures reception.
 pub(super) unsafe fn set_transceiver_span(
@@ -99,7 +124,9 @@ impl NativeSdkSource {
                 });
             }
             if info.ready() {
-                return unsafe { self.open_device(mode, &info.serial_number) };
+                unsafe { self.open_device(mode, &info.serial_number)? };
+                self.instrument.usb_superspeed = Some(info.superspeed());
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(Error::DeviceNotReady { serial });
