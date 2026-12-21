@@ -2,7 +2,7 @@
 name = "sdr-aaronia-rs"
 description = "Unified Rust interface for Aaronia Spectran Spectrum Analyzers / SDRs, featuring Python bindings, a SoapySDR plugin, HTTP streaming, and native SDK support."
 license = "GPL-3.0-or-later"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/isaacbentley/sdr-aaronia-rs"
@@ -38,7 +38,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # or JSON, never through a charset. `blocking` was never used.
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "deflate", "gzip"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
-serde_json = { version = "1.0", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 thiserror = "2.0"
 bytes = { version = "1.12", optional = true }
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
