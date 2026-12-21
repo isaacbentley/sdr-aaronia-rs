@@ -187,6 +187,11 @@ impl SdkSource {
             // return zero devices.
             let family = config.device_family().to_string();
             let open_mode = config.device_open_mode();
+            if !crate::native_sdk::DeviceOpenMode::from_open_string(&open_mode).carries_iq() {
+                return Err(crate::Error::Config(
+                    "an SDK source requires an IQ receive mode".into(),
+                ));
+            }
             let devices = native_source.find_devices(&family)?;
             if devices.is_empty() {
                 return Err(crate::Error::DeviceNotFound {
@@ -210,21 +215,7 @@ impl SdkSource {
                     .unwrap_or(&devices[0])
             };
 
-            let selected_serial =
-                crate::native_sdk::NativeSdkSource::get_device_serial(device_info);
-            if !device_info.ready() {
-                return Err(crate::Error::DeviceNotReady {
-                    serial: selected_serial,
-                });
-            }
-            if device_info.active() {
-                return Err(crate::Error::SdkApi {
-                    operation: "select receive device".into(),
-                    code: crate::native_sdk::SdkError::Busy,
-                });
-            }
-
-            native_source.open_device(&open_mode, &device_info.serial_number)?;
+            native_source.open_ready_device(&open_mode, device_info)?;
 
             // Configure device and start streaming; close the opened device
             // handle immediately if either setup step fails so the USB handle

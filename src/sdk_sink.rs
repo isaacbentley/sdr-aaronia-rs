@@ -209,6 +209,11 @@ impl SdkSink {
         crate::utils::maybe_block_in_place(|| unsafe {
             let family = config.device_family().to_string();
             let open_mode = config.device_open_mode();
+            if !open_mode.ends_with("/iqtransmitter") {
+                return Err(crate::Error::Config(
+                    "an SDK sink requires iqtransmitter mode".into(),
+                ));
+            }
             let devices = native_source.find_devices(&family)?;
             if devices.is_empty() {
                 return Err(crate::Error::DeviceNotFound {
@@ -232,21 +237,7 @@ impl SdkSink {
                     .unwrap_or(&devices[0])
             };
 
-            let selected_serial =
-                crate::native_sdk::NativeSdkSource::get_device_serial(device_info);
-            if !device_info.ready() {
-                return Err(crate::Error::DeviceNotReady {
-                    serial: selected_serial,
-                });
-            }
-            if device_info.active() {
-                return Err(crate::Error::SdkApi {
-                    operation: "select transmit device".into(),
-                    code: crate::native_sdk::SdkError::Busy,
-                });
-            }
-
-            native_source.open_device(&open_mode, &device_info.serial_number)?;
+            native_source.open_ready_device(&open_mode, device_info)?;
 
             let setup_res = native_source
                 .configure_iq_transmitter(

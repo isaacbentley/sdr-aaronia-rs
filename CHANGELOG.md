@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.16.0] - 2026-12-21
+
+### Native SDK
+- Choose a normal or ultra-fast hardware sweep with `set_sweep_speed`. The default leaves the existing setting alone. Sweep setup checks the required controls and accepts devices without a VBW control.
+- Set the ECO receiver's fast DC correction width, bypass the filter, or restore its original state with `DcCorrection`. The unified receiver retains the setting across restarts.
+- Open the selected device by serial and reject a busy device. A running unified ECO IQ receiver reopens when tuning from above 8 MHz to 8 MHz or below and reports the stream break.
+- An explicit ECO IQ transceiver receive session disables TX and sets the RF and demodulator controls separately. ECO TX uses at least 20 MHz of hardware span, independent of the packet rate. Center, span and gain are checked against device readback.
+- Corrected the documentation on native ECO IQ power scaling. The driver preserves the SDK sample scale. See [the SDK notes](https://github.com/isaacbentley/sdr-aaronia-rs/blob/v0.16.0/docs/SDKSPEC.md#eco-native-iq-dc-correction-and-hardware-sweep) for hardware limits and sources.
+
 ### Changed
 - The crate is an ordinary Rust library: its manifest no longer declares the `cdylib` and `staticlib` crate types. They made every build of the crate, as a dependency of another crate too, also link a shared library and write a static library holding every dependency and the standard library, which no Rust dependent uses. Measured on 0.14.0 with `futuresdr` enabled, on macOS arm64: 300 MB of archive and 23 MB of shared library per debug configuration, 92 MB and 7 MB in a fat-LTO release build, and the crate's own compile step took 7.9 s with them against 3.9 s without (debug). The C library is built on request and is the same library (same 72 exported `spectran_*` functions): `cargo rustc --release --lib --crate-type staticlib` or `--crate-type cdylib`, with the features you need. The SoapySDR plugin's CMake build and `tests/asan/run_asan.sh` do this themselves, so building the plugin is unchanged; a build script of your own that ran `cargo build` to get `libsdr_aaronia_rs.a`, `.so`, `.dylib` or `sdr_aaronia_rs.dll` must run `cargo rustc` instead.
 - The `futuresdr` feature no longer enables FutureSDR's `audio` feature, which brought cpal, rodio and symphonia with every codec into the build (39 crates on macOS and Windows, 31 on Linux, about a quarter of the compile time of a `futuresdr` build) for one example: no block in this crate plays or records sound. A crate that relied on `sdr-aaronia-rs` to switch FutureSDR's audio blocks on must enable `futuresdr/audio` itself. `examples/noaa_scanner.rs` now needs the new `futuresdr-audio` feature.

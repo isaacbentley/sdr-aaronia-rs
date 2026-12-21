@@ -125,13 +125,35 @@ pub(crate) fn sdk_options(labels: &str, disabled: u64) -> Vec<ConfigOption> {
         .collect()
 }
 
+/// Fast DC correction in the ECO IQ pipeline. Narrowing the filter reduces
+/// image artifacts near the tuner center at the cost of more center noise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DcCorrection {
+    /// Leave the device alone, or restore its original settings after an override.
+    #[default]
+    Keep,
+    Off,
+    /// Correction width in Hz (for example 20_000 or 100_000).
+    WidthHz(u32),
+}
+
+/// Hardware sweep speed, independent of resolution bandwidth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SweepSpeed {
+    /// Do not touch main/fsweep.
+    #[default]
+    Keep,
+    Normal,
+    UltraFast,
+}
+
 /// Explicit receive-only native SDK configuration. Unset fields preserve the
 /// legacy defaults; setting RF span does not reinterpret the IQ sample-rate API.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativeReceiverOptions {
     /// Bare SDK family. Enables explicit discovery of future family variants.
     pub family: Option<String>,
-    /// Mode suffix (`iqreceiver` or `raw`). No transmit mode is enabled here.
+    /// Mode suffix (`iqreceiver`, `raw`, or explicit `iqtransceiver` for reception).
     pub mode: Option<String>,
     /// RF span in Hz for an IQ receiver mode, validated against ConfigInfo.
     pub rf_span_hz: Option<f64>,

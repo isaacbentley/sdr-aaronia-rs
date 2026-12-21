@@ -35,6 +35,9 @@ impl FakePacket {
 thread_local! {
     static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     static FAIL: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static NODES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WRITES: RefCell<Vec<(String,String)>> = const { RefCell::new(Vec::new()) };
+    static ADJUST: Cell<bool> = const { Cell::new(false) };
     static CONFIG_AVAILABLE: Cell<bool> = const { Cell::new(false) };
     static LAST_OPEN_SERIAL: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Config paths `ConfigFind` reports as absent while the rest of the
@@ -64,6 +67,9 @@ fn reset(fail: &[&'static str]) -> std::sync::MutexGuard<'static, ()> {
     let guard = LIFECYCLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     *SDK_LIVE_INITS.lock().unwrap_or_else(|p| p.into_inner()) = 0;
     CONFIG_AVAILABLE.with(|available| available.set(false));
+    NODES.with(|nodes| nodes.borrow_mut().clear());
+    WRITES.with(|writes| writes.borrow_mut().clear());
+    ADJUST.set(false);
     LAST_OPEN_SERIAL.with(|serial| *serial.borrow_mut() = None);
     MISSING_CONFIG.with(|missing| missing.borrow_mut().clear());
     ENUMERATE_FOREVER.with(|forever| forever.set(false));
@@ -201,6 +207,20 @@ unsafe extern "C" fn mock_config_get_name(
 ) -> u32 {
     AARTSAAPI_ERROR_NOT_FOUND
 }
+fn path_of(config: *mut AARTSAAPI_Config) -> String {
+    let index = unsafe { (*config).d.addr() - 1 };
+    NODES.with(|nodes| nodes.borrow()[index].clone())
+}
+fn last_value(path: &str) -> Option<String> {
+    WRITES.with(|writes| {
+        writes
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(name, _)| name == path)
+            .map(|(_, v)| v.clone())
+    })
+}
 unsafe extern "C" fn mock_config_find(
     _device: *mut AARTSAAPI_Device,
     _group: *mut AARTSAAPI_Config,
@@ -213,7 +233,11 @@ unsafe extern "C" fn mock_config_find(
     }
     if CONFIG_AVAILABLE.with(Cell::get) {
         unsafe {
-            (*_config).d = std::ptr::dangling_mut::<u8>().cast();
+            (*_config).d = NODES.with(|nodes| {
+                let mut nodes = nodes.borrow_mut();
+                nodes.push(path);
+                std::ptr::without_provenance_mut(nodes.len())
+            });
         }
         AARTSAAPI_OK
     } else {
@@ -225,6 +249,14 @@ unsafe extern "C" fn mock_config_set_float(
     _config: *mut AARTSAAPI_Config,
     _value: f64,
 ) -> u32 {
+    if FAIL.with(|fail| fail.borrow().contains(&"disabled_width")) && _value == 20_000.0 {
+        return AARTSAAPI_WARNING_VALUE_DISABLED;
+    }
+    let value = if ADJUST.get() { _value + 1.0 } else { _value };
+    WRITES.with(|w| w.borrow_mut().push((path_of(_config), value.to_string())));
+    if ADJUST.get() {
+        return AARTSAAPI_WARNING_VALUE_ADJUSTED;
+    }
     call("config_write")
 }
 unsafe extern "C" fn mock_config_set_string(
@@ -232,7 +264,9 @@ unsafe extern "C" fn mock_config_set_string(
     _config: *mut AARTSAAPI_Config,
     _value: *const WideChar,
 ) -> u32 {
-    AARTSAAPI_ERROR_NOT_FOUND
+    let text = unsafe { widestring::WideCStr::from_ptr_str(_value) }.to_string_lossy();
+    WRITES.with(|w| w.borrow_mut().push((path_of(_config), text)));
+    call("config_write")
 }
 unsafe extern "C" fn mock_config_set_integer(
     _device: *mut AARTSAAPI_Device,
@@ -247,7 +281,20 @@ unsafe extern "C" fn mock_config_get_string(
     _value: *mut WideChar,
     _size: *mut i64,
 ) -> u32 {
-    AARTSAAPI_ERROR_NOT_FOUND
+    if !path_of(_config).ends_with("/bypass") {
+        return AARTSAAPI_ERROR_NOT_FOUND;
+    }
+    let state = last_value(&path_of(_config)).unwrap_or_else(|| "true".to_owned());
+    let text = string_to_wide(&state).unwrap();
+    let words = text.as_slice_with_nul();
+    unsafe {
+        if *_size < words.len() as i64 {
+            return AARTSAAPI_ERROR_BUFFER_SIZE;
+        }
+        std::ptr::copy_nonoverlapping(words.as_ptr(), _value, words.len());
+        *_size = words.len() as i64;
+    }
+    AARTSAAPI_OK
 }
 unsafe extern "C" fn mock_config_get_info(
     _device: *mut AARTSAAPI_Device,
@@ -258,8 +305,14 @@ unsafe extern "C" fn mock_config_get_info(
         return AARTSAAPI_ERROR_NOT_FOUND;
     }
     unsafe {
-        (*_info).min_value = -55.0;
-        (*_info).max_value = 23.0;
+        let (min, max) = match path_of(_config).as_str() {
+            "main/centerfreq" | "main/centerfreqrx" | "main/demodcenterfreq" => (22e6, 8e9),
+            "main/spanfreq" | "main/demodspanfreq" => (1.0, 200e6),
+            "calibration/SpectranV6EcoDCFastOffset1/frequency" => (1000.0, 400e3),
+            _ => (-55.0, 23.0),
+        };
+        (*_info).min_value = min;
+        (*_info).max_value = max;
         (*_info).step_value = 0.5;
     }
     AARTSAAPI_OK
@@ -269,7 +322,19 @@ unsafe extern "C" fn mock_config_get_float(
     _config: *mut AARTSAAPI_Config,
     _value: *mut f64,
 ) -> u32 {
-    AARTSAAPI_ERROR_NOT_FOUND
+    let path = path_of(_config);
+    if let Some(value) = last_value(&path).and_then(|v| v.parse().ok()) {
+        unsafe {
+            *_value = value;
+        }
+    } else if path.ends_with("/frequency") {
+        unsafe {
+            *_value = 200e3;
+        }
+    } else {
+        return AARTSAAPI_ERROR_NOT_FOUND;
+    }
+    AARTSAAPI_OK
 }
 unsafe extern "C" fn mock_config_get_integer(
     _device: *mut AARTSAAPI_Device,
@@ -736,7 +801,7 @@ fn tx_configuration_refuses_a_missing_node_before_any_write() {
     }
 }
 
-/// The mock declares -55 to +23 for every node. A gain outside what the
+/// The mock declares -55 to +23 for gain. A gain outside what the
 /// device declares is refused before anything is written; one inside it
 /// writes centre, span and gain.
 #[test]
@@ -853,4 +918,128 @@ fn device_enumeration_is_capped() {
         devices.len(),
         NativeSdkSource::MAX_ENUMERATED_DEVICES as usize
     );
+}
+
+#[test]
+fn eco_tx_span_is_independent_of_rate_and_adjustment_is_an_error() {
+    let _guard = reset(&[]);
+    CONFIG_AVAILABLE.set(true);
+    let mut sdk = source(false, false);
+    sdk.open_mode = Some(DeviceOpenMode::from_open_string(
+        "spectranv6eco/iqtransmitter",
+    ));
+    unsafe {
+        assert!(sdk.configure_iq_transmitter(21e6, 1e6, -20.0).is_err());
+        assert!(!calls().contains(&"config_write"));
+        for (rate, span) in [(1e6, 20e6), (10e6, 20e6), (30e6, 30e6)] {
+            sdk.configure_iq_transmitter(915e6, rate, -20.0).unwrap();
+            assert_eq!(last_value("main/spanfreq"), Some(span.to_string()));
+        }
+        sdk.open_mode = Some(DeviceOpenMode::from_open_string("spectranv6/iqtransmitter"));
+        sdk.configure_iq_transmitter(915e6, 1e6, -20.0).unwrap();
+        assert_eq!(last_value("main/spanfreq").as_deref(), Some("1000000"));
+        ADJUST.set(true);
+        assert!(sdk.configure_iq_transmitter(915e6, 1e6, -20.0).is_err());
+    }
+}
+
+#[test]
+fn eco_transceiver_uses_separate_rf_and_demodulator_settings() {
+    let _guard = reset(&[]);
+    CONFIG_AVAILABLE.set(true);
+    MISSING_CONFIG.with(|m| m.borrow_mut().push("main/centerfreq"));
+    let mut sdk = source(false, false);
+    sdk.open_mode = Some(DeviceOpenMode::from_open_string(
+        "spectranv6eco/iqtransceiver",
+    ));
+    unsafe {
+        sdk.configure_iq_receiver(100e6, 3e6, -20.0, None).unwrap();
+        assert_eq!(last_value("device/transmittermode").as_deref(), Some("Off"));
+        for key in ["main/demodcenterfreq", "main/centerfreqrx"] {
+            assert_eq!(last_value(key).as_deref(), Some("100000000"));
+        }
+        assert_eq!(last_value("main/spanfreq").as_deref(), Some("20000000"));
+        assert_eq!(last_value("main/demodspanfreq").as_deref(), Some("2000000"));
+        assert_eq!(sdk.set_rf_span_hz(31e6).unwrap(), 31e6);
+        assert_eq!(last_value("main/spanfreq").as_deref(), Some("31000000"));
+    }
+}
+
+#[test]
+fn refused_dc_width_does_not_leave_the_filter_enabled() {
+    let _guard = reset(&["disabled_width"]);
+    CONFIG_AVAILABLE.set(true);
+    let mut sdk = source(false, false);
+    assert!(unsafe { sdk.set_dc_correction(DcCorrection::WidthHz(20_000)) }.is_err());
+    assert_eq!(
+        last_value("calibration/SpectranV6EcoDCFastOffset1/bypass").as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        last_value("calibration/SpectranV6EcoDCFastOffset1/frequency").as_deref(),
+        Some("200000")
+    );
+}
+
+#[test]
+fn ready_open_refuses_a_busy_unit_and_opens_the_selected_serial() {
+    let _guard = reset(&[]);
+    let mut sdk = source(false, false);
+    let mut info = AARTSAAPI_DeviceInfo {
+        cbsize: std::mem::size_of::<AARTSAAPI_DeviceInfo>() as i64,
+        serial_number: [0; 120],
+        ready: 1,
+        active: 1,
+        superspeed: 1,
+        boost: 0,
+    };
+    info.serial_number[0] = b'X' as WideChar;
+    unsafe {
+        sdk.stop_streaming().unwrap();
+        let mode = "spectranv6eco/iqreceiver";
+        assert!(matches!(
+            sdk.open_ready_device(mode, &info),
+            Err(Error::SdkApi {
+                code: SdkError::Busy,
+                ..
+            })
+        ));
+        assert!(last_open_serial().is_none());
+        info.active = 0;
+        sdk.open_ready_device(mode, &info).unwrap();
+        assert_eq!(last_open_serial().as_deref(), Some("X"));
+    }
+}
+
+#[test]
+fn dc_keep_restores_original_width_and_bypass_and_sweep_is_opt_in() {
+    let _guard = reset(&[]);
+    let mut sdk = source(false, false);
+    const BYPASS: &str = "calibration/SpectranV6EcoDCFastOffset1/bypass";
+    const WIDTH: &str = "calibration/SpectranV6EcoDCFastOffset1/frequency";
+    unsafe {
+        sdk.set_dc_correction(DcCorrection::Keep).unwrap();
+        sdk.set_sweep_speed(SweepSpeed::Keep).unwrap();
+        assert!(sdk.set_sweep_speed(SweepSpeed::UltraFast).is_err());
+        CONFIG_AVAILABLE.set(true);
+        assert!(sdk.set_dc_correction(DcCorrection::WidthHz(999)).is_err());
+        assert!(!calls().contains(&"config_write"));
+        sdk.set_dc_correction(DcCorrection::WidthHz(20_000))
+            .unwrap();
+        assert_eq!(last_value(WIDTH).as_deref(), Some("20000"));
+        assert_eq!(last_value(BYPASS).as_deref(), Some("false"));
+        sdk.set_dc_correction(DcCorrection::Off).unwrap();
+        assert_eq!(last_value(BYPASS).as_deref(), Some("true"));
+        sdk.set_dc_correction(DcCorrection::Keep).unwrap();
+        assert_eq!(last_value(WIDTH).as_deref(), Some("200000"));
+        assert_eq!(last_value(BYPASS).as_deref(), Some("true"));
+        sdk.open_mode = Some(DeviceOpenMode::EcoSweepsa);
+        assert!(sdk.set_dc_correction(DcCorrection::Off).is_err());
+        sdk.set_sweep_speed(SweepSpeed::UltraFast).unwrap();
+        assert_eq!(last_value("main/fsweep").as_deref(), Some("true"));
+        sdk.set_sweep_speed(SweepSpeed::Normal).unwrap();
+        assert_eq!(last_value("main/fsweep").as_deref(), Some("false"));
+        MISSING_CONFIG.with(|m| m.borrow_mut().push("main/fsweep"));
+        assert!(sdk.set_sweep_speed(SweepSpeed::UltraFast).is_err());
+    }
 }

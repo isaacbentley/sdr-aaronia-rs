@@ -563,14 +563,37 @@ a full V6 opened single-channel really does have one channel to offer.
 > development device is a single-channel V6 ECO. Verify against a full
 > V6 before production use.
 
-### Per-mode IQ scaling
+### ECO native IQ, DC correction and hardware sweep
 
-The samples reveal that the f32 components in `AARTSAAPI_Packet::fp32`
-are in volts but the *full-scale magnitude depends on the open mode*:
-roughly ±10 mV on `spectranv6eco/iqreceiver` (IQReceiverEco.cpp:48 uses
-`* 5 * 1000`) and ±1 mV on `spectranv6/raw` (RawIQ.cpp:48 uses
-`* 50 * 1000`). Callers that need physical units must consult
-`NativeSdkSource::open_mode()`.
+The native reader forwards finite samples unchanged. In the Windows V6 ECO
+150XA-6 measurements in [OnAir #985](https://github.com/adswill/OnAir-SDR/pull/985),
+nominal RX power is `10 log10(mean(I² + Q²))` dBm in IQ receiver and raw
+mode. Applying a 50-ohm voltage conversion overstates it by 13 dB.
+TX has a different scale. Other models and HTTP streams need their own
+verification. A persistent WARN_INACCURATE can also indicate expired
+calibration or clock instability. It does not establish sample loss.
+
+On a native ECO IQ source, before starting the stream, call
+`source.set_dc_correction(DcCorrection::WidthHz(100_000))?`. Import the
+enum from `sdr_aaronia_rs::capabilities`. A narrower width reduces spurs
+near the center but raises the noise floor there. `Off` bypasses the fast
+filter. `Keep` leaves the device untouched or restores its saved state.
+A live change does not flush packets already queued by the device.
+
+For a low-level sweepsa source, configure the sweep, then use
+`set_sweep_speed(SweepSpeed::UltraFast)` or `SweepSpeed::Normal` before
+starting. `SweepSpeed::Keep` leaves the optional control untouched. The
+packet's start and step determine bin positions at either speed.
+
+The default ECO receive mode remains iqreceiver. An explicit ECO
+iqtransceiver receive open switches the transmitter off before starting
+and configures separate RF and demodulator centers and spans. Use an
+iqtransmitter session for TX. The driver does not coordinate duplex
+clients. As measured in [OnAir #538](https://github.com/adswill/OnAir-SDR/pull/538),
+ECO TX needs at least 20 MHz hardware span even at low IQ packet rates.
+TX center, span and gain must read back correctly. Unified ECO iqreceiver
+retunes from above 8 MHz down to 8 MHz or lower reopen the selected device.
+No automatic global reset is issued.
 
 ### USB pipe is FPGA-fixed at f32
 

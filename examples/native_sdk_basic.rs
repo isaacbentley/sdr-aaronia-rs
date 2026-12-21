@@ -105,10 +105,8 @@ fn main() -> anyhow::Result<()> {
             if n > 0 {
                 println!("Batch {}: Got {} IQ samples", i + 1, n);
 
-                // Calculate some basic statistics. The f32 components are
-                // in volts but the front-end gain depends on the open
-                // mode (see `NativeSdkSource::read_samples` doc-comment
-                // for the iqreceiver vs. raw scaling).
+                // Mean native IQ power. See SDKSPEC.md for the measured ECO
+                // scale and the limits of absolute calibration.
                 let avg_power: f32 = buffer.iter().map(|s| s.norm_sqr()).sum::<f32>() / n as f32;
 
                 println!("  Average power: {:.2} dB", 10.0 * avg_power.log10());

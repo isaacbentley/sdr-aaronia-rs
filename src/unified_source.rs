@@ -578,6 +578,12 @@ pub struct SpectranSource {
         target_pointer_width = "64"
     ))]
     native_source: Option<NativeSdkSource>,
+    #[cfg(all(
+        feature = "native-sdk",
+        any(target_os = "windows", target_os = "linux"),
+        target_pointer_width = "64"
+    ))]
+    dc_correction: crate::capabilities::DcCorrection,
 
     http_auth: crate::http_endpoints::AuthMethod,
     /// Shared with the HTTP reader task, which reads it before
@@ -754,6 +760,12 @@ impl SpectranSource {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
 
             http_auth,
             listen_only: Arc::new(AtomicBool::new(listen_only)),
@@ -1037,28 +1049,7 @@ impl SpectranSource {
             };
 
             let selected_serial = NativeSdkSource::get_device_serial(device_info);
-            if !device_info.ready() {
-                return Err(Error::DeviceNotReady {
-                    serial: selected_serial,
-                });
-            }
-            if device_info.active() {
-                return Err(Error::SdkApi {
-                    operation: "select receive device".into(),
-                    code: crate::native_sdk::SdkError::Busy,
-                });
-            }
-            // `WideChar` is u16 on Windows and u32 on Linux; widen
-            // through u32 first so the cast compiles on both targets.
-            let serial_wide: Vec<widestring::WideChar> = selected_serial
-                .encode_utf16()
-                .chain([0])
-                .map(|c| c as widestring::WideChar)
-                .collect();
-
-            // Open and configure device. Roll back the opened handle if
-            // configuration fails so the USB device is not stranded open.
-            source.open_device(&open_mode, &serial_wide)?;
+            source.open_ready_device(&open_mode, device_info)?;
             if let Err(e) = source.configure_iq_receiver_with_options(
                 config.center_frequency_hz,
                 config.sample_rate_hz,
@@ -1070,6 +1061,7 @@ impl SpectranSource {
                 return Err(e);
             }
 
+            source.set_dc_correction(self.dc_correction)?;
             config.device_serial = Some(selected_serial);
             config.native.family = Some(device_family.to_owned());
             config.native.mode = Some(open_mode.split_once('/').unwrap().1.to_owned());
@@ -1984,6 +1976,38 @@ impl SpectranSource {
                 target_pointer_width = "64"
             ))]
             SourceType::NativeSdk => {
+                // A live downward crossing on the ECO can leave the HF
+                // signal path muted despite packets reporting the new center.
+                if self.config.center_frequency_hz > 8e6
+                    && hz <= 8e6
+                    && self.native_source.as_ref().is_some_and(|s| {
+                        s.is_streaming()
+                            && s.open_mode()
+                                == Some(crate::native_sdk::DeviceOpenMode::EcoIqReceiver)
+                    })
+                {
+                    if self
+                        .device_capabilities()
+                        .await
+                        .center_frequency_hz
+                        .is_some_and(|r| !r.contains(hz))
+                    {
+                        return Err(Error::Config(format!("center {hz} outside device bounds")));
+                    }
+                    let previous = self.config.center_frequency_hz;
+                    self.stop_streaming().await?;
+                    self.config.center_frequency_hz = hz;
+                    if let Err(error) = self.start_streaming().await {
+                        self.config.center_frequency_hz = previous;
+                        self.start_streaming().await.map_err(|restore| Error::Sdk(format!(
+                            "HF retune failed ({error}), restoring previous capture failed ({restore})"
+                        )))?;
+                        self.pending_overrun = true;
+                        return Err(error);
+                    }
+                    self.pending_overrun = true;
+                    return Ok(());
+                }
                 if let Some(ref mut source) = self.native_source {
                     let sample_rate_hz = self.config.sample_rate_hz;
                     let reference_level_dbm = self.config.reference_level_dbm;
@@ -2146,6 +2170,25 @@ impl SpectranSource {
         }
         self.config.sample_rate_hz = hz;
         Ok(())
+    }
+
+    /// Override fast DC correction on an open native ECO receiver. The
+    /// choice persists across stop/start. Keep restores the original filter.
+    pub fn set_dc_correction(&mut self, setting: crate::capabilities::DcCorrection) -> Result<()> {
+        #[cfg(all(
+            feature = "native-sdk",
+            any(target_os = "windows", target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        if let Some(source) = self.native_source.as_mut() {
+            crate::utils::maybe_block_in_place(|| unsafe { source.set_dc_correction(setting) })?;
+            self.dc_correction = setting;
+            return Ok(());
+        }
+        let _ = setting;
+        Err(Error::Config(
+            "DC correction requires an open native SDK receiver".into(),
+        ))
     }
 
     /// Request native IQ receiver RF span in Hz. Returned value is the SDK's
@@ -3116,6 +3159,12 @@ mod tests {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
             http_auth: crate::http_endpoints::AuthMethod::None,
             listen_only: Arc::new(AtomicBool::new(false)),
             http_client: None,
@@ -3206,6 +3255,12 @@ mod tests {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
             http_auth: crate::http_endpoints::AuthMethod::None,
             listen_only: Arc::new(AtomicBool::new(false)),
             http_client: None,
@@ -3248,6 +3303,12 @@ mod tests {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
             http_auth: crate::http_endpoints::AuthMethod::None,
             listen_only: Arc::new(AtomicBool::new(false)),
             http_client: None,
@@ -3292,6 +3353,12 @@ mod tests {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
             http_auth: crate::http_endpoints::AuthMethod::None,
             listen_only: Arc::new(AtomicBool::new(false)),
             http_client: None,
@@ -3500,6 +3567,12 @@ mod tests {
                 target_pointer_width = "64"
             ))]
             native_source: None,
+            #[cfg(all(
+                feature = "native-sdk",
+                any(target_os = "windows", target_os = "linux"),
+                target_pointer_width = "64"
+            ))]
+            dc_correction: Default::default(),
             http_auth: crate::http_endpoints::AuthMethod::None,
             listen_only: Arc::new(AtomicBool::new(false)),
             http_client: None,

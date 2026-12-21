@@ -240,16 +240,16 @@ Add the following to your `Cargo.toml`:
 ```toml
 [dependencies]
 # By default: HTTP (with TLS, for `https://` URLs), .rtsa files and the C API
-sdr-aaronia-rs = "0.15"
+sdr-aaronia-rs = "0.16"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros"] }
 
 # To enable additional backends, opt into their features (e.g. native-sdk, futuresdr;
 # futuresdr needs a nightly toolchain, see Feature Flags)
-# sdr-aaronia-rs = { version = "0.15", features = ["native-sdk", "futuresdr"] }
+# sdr-aaronia-rs = { version = "0.16", features = ["native-sdk", "futuresdr"] }
 
 # RTSA itself serves plain http://. Without TLS the HTTP client is about 3 MB
 # smaller in your binary and builds no C code (see Feature Flags)
-# sdr-aaronia-rs = { version = "0.15", default-features = false, features = ["http", "file"] }
+# sdr-aaronia-rs = { version = "0.16", default-features = false, features = ["http", "file"] }
 ```
 
 HTTP reads use one timeout budget for the entire requested block and return partial data at a timeout, frequency change, sample-rate change, or detected gap; native-SDK reads likewise stop at a timeout or a change of packet geometry (centre, span or rate). `capture_frequency_hz()` and `capture_sample_rate_hz()` describe the returned samples even when newer packets are queued. File tuning setters preserve the recording's metadata.

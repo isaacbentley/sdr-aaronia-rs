@@ -290,9 +290,7 @@ static SoapySDR::Device *makeAaronia(const SoapySDR::Kwargs &args) {
     // (`SpectranSource::new` refuses it), so this also covers the
     // compile-time half without a second check.
     //
-    // Still not a hardware check: a V6 ECO has no transmitter and would
-    // be advertised as having one here; settling that needs an SDK
-    // query this crate does not yet make.
+    // Hardware support depends on the installed options, including on ECO models.
     bool txPossible = false;
     std::string resolvedSerial = args.count("serial") != 0 ? args.at("serial") : "";
     if (FfiSourceInfo* info = spectran_source_get_source_info(source.p)) {

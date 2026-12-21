@@ -11,7 +11,11 @@
 //! This module provides Rust bindings to the official Aaronia RTSA SDK
 //! based on the verified API specification and SDK samples.
 
+use crate::capabilities::{DcCorrection, SweepSpeed};
 use crate::{Error, Result};
+
+#[path = "native_sdk_settings.rs"]
+mod settings;
 use libloading::{Library, Symbol};
 use num_complex::Complex32;
 #[cfg(target_os = "windows")]
@@ -942,17 +946,27 @@ impl NativeSdkClient {
         unsafe {
             let mut result = (self.rescan_devices)(handle, timeout_ms);
             let mut retries = 0;
-            let max_retries = 50; // 5 seconds total
+            let max_retries = 50;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 
             // Handle retry logic as per SDK documentation
-            while result == AARTSAAPI_RETRY && retries < max_retries {
+            while result == AARTSAAPI_RETRY
+                && retries < max_retries
+                && std::time::Instant::now() < deadline
+            {
                 warn!(
                     "Device rescan returned RETRY, retrying ({}/{})",
                     retries + 1,
                     max_retries
                 );
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                result = (self.rescan_devices)(handle, timeout_ms);
+                let remaining_ms = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as i32;
+                if remaining_ms == 0 {
+                    break;
+                }
+                result = (self.rescan_devices)(handle, timeout_ms.min(remaining_ms));
                 retries += 1;
             }
 
@@ -1202,6 +1216,14 @@ impl NativeSdkClient {
         unsafe {
             let result = (self.config_set_float)(device, config, value);
             check_res(result, "AARTSAAPI_ConfigSetFloat")?;
+            // Bandwidth settings may snap to an available value. A disabled
+            // control or a pending operation did not confirm any such setting.
+            if !matches!(result, AARTSAAPI_OK | AARTSAAPI_WARNING_VALUE_ADJUSTED) {
+                return Err(Error::Config(format!(
+                    "float setting {value} refused ({})",
+                    result_message(result)
+                )));
+            }
             debug!("Config float value set to: {}", value);
             Ok(())
         }
@@ -1256,6 +1278,12 @@ impl NativeSdkClient {
             let mut value: f64 = 0.0;
             let result = (self.config_get_float)(device, config, &mut value);
             check_res(result, "AARTSAAPI_ConfigGetFloat")?;
+            if result != AARTSAAPI_OK || !value.is_finite() {
+                return Err(Error::Config(format!(
+                    "invalid float readback {value} ({})",
+                    result_message(result)
+                )));
+            }
             Ok(value)
         }
     }
@@ -1775,6 +1803,10 @@ impl DeviceOpenMode {
         }
     }
 
+    fn is_eco_transceiver(&self) -> bool {
+        self.as_open_string() == "spectranv6eco/iqtransceiver"
+    }
+
     pub(crate) fn is_iq_receiver_pipeline(&self) -> bool {
         match self {
             Self::EcoIqReceiver | Self::IqReceiver => true,
@@ -1876,6 +1908,7 @@ pub struct NativeSdkSource {
     /// concurrent shared-reference callers cannot race on `self.device`
     /// inside the C++ config tree while `NativeSdkSource` remains `Sync`.
     device_query_lock: std::sync::Mutex<()>,
+    original_dc: Option<(String, f64)>,
 }
 
 /// Which of the two packet-consuming read paths a streaming session
@@ -2028,6 +2061,7 @@ impl NativeSdkSource {
             drop_events: 0,
             overrun_pending: false,
             last_packet_end_time_s: 0.0,
+            original_dc: None,
             device_query_lock: std::sync::Mutex::new(()),
         }
     }
@@ -2302,6 +2336,7 @@ impl NativeSdkSource {
                 .open_device(handle, device_type, serial_number)?;
             self.device = Some(device);
             self.open_mode = Some(DeviceOpenMode::from_open_string(device_type));
+            self.original_dc = None;
 
             info!("Device {} opened successfully", device_type);
             Ok(())
@@ -2445,20 +2480,8 @@ impl NativeSdkSource {
 
     /// Configure the `sweepsa` (spectrum sweep) config group.
     ///
-    /// > [!WARNING]
-    /// > Key names now match Aaronia's `SweepSpectrumEco` sample, which
-    /// > sets `main/startfreq`, `main/stopfreq`, `main/rbwfreq` and
-    /// > `main/reflevel` after opening `spectranv6eco/sweepsa`. This code
-    /// > previously sent `main/rbw`, which no sample uses.
-    /// >
-    /// > Still hardware-unverified: the `main/startfreq`/`main/stopfreq`/
-    /// > `main/rbw`/`main/vbw` config paths are inferred from the naming
-    /// > convention used elsewhere in the SDK config tree, not confirmed
-    /// > against a live `sweepsa`-mode device (the developer's V6 ECO
-    /// > only exercises `iqreceiver` mode). Each key is set best-effort —
-    /// > a missing key is silently skipped, matching the eco-mode
-    /// > tolerance in [`Self::configure_iq_receiver`] — so verify the
-    /// > resulting device state before relying on this in production.
+    /// Start, stop and RBW must exist. VBW is optional. For an explicit
+    /// speed, call [`Self::set_sweep_speed`] before starting the stream.
     pub unsafe fn configure_sweepsa(&mut self, config: &SweepsaConfig) -> Result<()> {
         unsafe { self.configure_sweepsa_with_reference_level(config, None) }
     }
@@ -2477,12 +2500,11 @@ impl NativeSdkSource {
             }
             if !config.start_frequency.is_finite()
                 || !config.stop_frequency.is_finite()
-                || config.start_frequency <= 0.0
+                || config.start_frequency < 0.0
                 || config.start_frequency >= config.stop_frequency
             {
                 return Err(Error::Config(
-                    "sweepsa start_frequency and stop_frequency must be positive, finite, and start < stop"
-                        .into(),
+                    "sweepsa frequencies must be finite with 0 <= start < stop".into(),
                 ));
             }
             if !config.rbw.is_finite()
@@ -2524,27 +2546,18 @@ impl NativeSdkSource {
                 None
             };
 
-            if let Ok(mut config_node) =
-                self.client.find_config(device, &mut root, "main/startfreq")
-            {
-                self.client
-                    .set_config_float(device, &mut config_node, config.start_frequency)?;
-                info!("Set sweepsa startfreq to {} Hz", config.start_frequency);
-            }
-
-            if let Ok(mut config_node) = self.client.find_config(device, &mut root, "main/stopfreq")
-            {
-                self.client
-                    .set_config_float(device, &mut config_node, config.stop_frequency)?;
-                info!("Set sweepsa stopfreq to {} Hz", config.stop_frequency);
-            }
-
-            if let Ok(mut config_node) = self.client.find_config(device, &mut root, "main/rbwfreq")
-            {
-                self.client
-                    .set_config_float(device, &mut config_node, config.rbw)?;
-                info!("Set sweepsa rbw to {} Hz", config.rbw);
-            }
+            let mut start = self
+                .client
+                .find_config(device, &mut root, "main/startfreq")?;
+            let mut stop = self
+                .client
+                .find_config(device, &mut root, "main/stopfreq")?;
+            let mut rbw = self.client.find_config(device, &mut root, "main/rbwfreq")?;
+            self.client
+                .set_config_float(device, &mut start, config.start_frequency)?;
+            self.client
+                .set_config_float(device, &mut stop, config.stop_frequency)?;
+            self.client.set_config_float(device, &mut rbw, config.rbw)?;
 
             if let Ok(mut config_node) = self.client.find_config(device, &mut root, "main/vbw") {
                 self.client
@@ -2553,7 +2566,8 @@ impl NativeSdkSource {
             }
 
             if let Some((mut node, level)) = reference {
-                self.client.set_config_float(device, &mut node, level)?;
+                self.client
+                    .set_exact_float(device, &mut node, level, "sweep reference level")?;
                 info!("Set sweepsa reference level to {} dBm", level);
             }
 
@@ -2683,6 +2697,10 @@ impl NativeSdkSource {
                 ValueRange::new(info.min_value, info.max_value, info.step_value)
             };
             let mut range = range;
+            let trx = self
+                .open_mode
+                .as_ref()
+                .is_some_and(DeviceOpenMode::is_eco_transceiver);
             let mut caps = DeviceCapabilities {
                 transport: Some("native-sdk".into()),
                 sdk_version: Some(self.client.get_version()),
@@ -2690,8 +2708,16 @@ impl NativeSdkSource {
                     .open_mode
                     .as_ref()
                     .map(|mode| mode.as_open_string().to_string()),
-                center_frequency_hz: range("main/centerfreq"),
-                rf_span_hz: range("main/spanfreq"),
+                center_frequency_hz: range(if trx {
+                    "main/demodcenterfreq"
+                } else {
+                    "main/centerfreq"
+                }),
+                rf_span_hz: range(if trx {
+                    "main/demodspanfreq"
+                } else {
+                    "main/spanfreq"
+                }),
                 reference_level_dbm: range("main/reflevel"),
                 ..DeviceCapabilities::default()
             };
@@ -2766,11 +2792,24 @@ impl NativeSdkSource {
                 .as_mut()
                 .ok_or_else(|| Error::Sdk("No device opened".into()))?;
             let mut root = self.client.get_config_root(device)?;
-            let mut span = self
-                .client
-                .find_config(device, &mut root, "main/spanfreq")?;
+            let trx = self
+                .open_mode
+                .as_ref()
+                .is_some_and(DeviceOpenMode::is_eco_transceiver);
+            let mut span = self.client.find_config(
+                device,
+                &mut root,
+                if trx {
+                    "main/demodspanfreq"
+                } else {
+                    "main/spanfreq"
+                },
+            )?;
             let info = self.client.get_config_info(device, &mut span)?;
             crate::stream_geometry::validate_eco_span(hz, info.min_value, info.max_value)?;
+            if trx {
+                settings::set_transceiver_span(&self.client, device, &mut root, hz)?;
+            }
             self.client.set_config_float(device, &mut span, hz)?;
             let applied = self.client.get_config_float(device, &mut span)?;
             self.sample_buffer.clear();
@@ -2946,80 +2985,81 @@ impl NativeSdkSource {
                 .is_some_and(DeviceOpenMode::is_iq_receiver_pipeline);
             let explicit_raw =
                 options.receiver_clock.is_some() || options.decimation_factor.is_some();
-            if eco_iq {
-                // ECO spanfreq is RF bandwidth. Its USB IQ rate can be capped
-                // independently; the raw-mode clock rule does not limit it.
-                let mut span = self
-                    .client
-                    .find_config(device, &mut root, "main/spanfreq")?;
-                let bounds = self.client.get_config_info(device, &mut span)?;
-                crate::stream_geometry::validate_eco_span(
-                    options
-                        .rf_span_hz
-                        .unwrap_or(sample_rate_hz / crate::utils::IQ_RATE_CLOCK_RATIO),
-                    bounds.min_value,
-                    bounds.max_value,
-                )?;
-            } else if !explicit_raw {
-                crate::utils::validate_iq_mode(sample_rate_hz, intended_clock_hz)?;
-            }
-
-            // Configure center frequency
-            if let Ok(mut config) = self
-                .client
-                .find_config(device, &mut root, "main/centerfreq")
-            {
-                self.client
-                    .set_config_float(device, &mut config, center_frequency_hz)?;
-                info!("Set center frequency to {} Hz", center_frequency_hz);
-            } else {
-                warn!("Could not find main/centerfreq config");
-            }
-
-            // Configure span frequency (for IQ receiver mode).
-            //
-            // On `spectranv6eco/iqreceiver` the key is a *bandwidth*, and
-            // the pipeline delivers samples at 1.5x it — measured on a
-            // V6 ECO: a 15.36 MHz request streamed at 23.04 MS/s, 10 MHz
-            // at 15.0, every rung exactly x1.5 up to a 59.2 MS/s USB
-            // ceiling. This crate's `sample_rate_hz` *is* the sample
-            // rate (the HTTP backend delivers exactly it), so ask the
-            // ECO for rate / 1.5 and the caller gets the rate it named
-            // on every backend. `spectranv6/raw` is left as-is: not
-            // measured here.
-            let spanfreq_to_write = if eco_iq {
+            let trx = self
+                .open_mode
+                .as_ref()
+                .is_some_and(DeviceOpenMode::is_eco_transceiver);
+            let span_hz = if eco_iq {
                 options
                     .rf_span_hz
                     .unwrap_or(sample_rate_hz / crate::utils::IQ_RATE_CLOCK_RATIO)
             } else {
+                if !explicit_raw {
+                    crate::utils::validate_iq_mode(sample_rate_hz, intended_clock_hz)?;
+                }
                 sample_rate_hz
             };
-            if !explicit_raw {
-                if let Ok(mut config) = self.client.find_config(device, &mut root, "main/spanfreq")
-                {
-                    self.client
-                        .set_config_float(device, &mut config, spanfreq_to_write)?;
-                    if eco_iq {
-                        info!(
-                            "Set span frequency to {} Hz (bandwidth) for a {} S/s rate",
-                            spanfreq_to_write, sample_rate_hz
-                        );
-                    } else {
-                        info!("Set sample rate to {} Hz", sample_rate_hz);
-                    }
-                } else {
-                    warn!("Could not find main/spanfreq config");
-                }
-            }
-
-            // Configure reference level
-            if let Ok(mut config) = self.client.find_config(device, &mut root, "main/reflevel") {
-                self.client
-                    .set_config_float(device, &mut config, reference_level_dbm)?;
-                info!("Set reference level to {} dBm", reference_level_dbm);
+            let center_key = if trx {
+                "main/demodcenterfreq"
             } else {
-                warn!("Could not find main/reflevel config");
+                "main/centerfreq"
+            };
+            let span_key = if trx {
+                "main/demodspanfreq"
+            } else {
+                "main/spanfreq"
+            };
+            let mut center = self.client.find_config(device, &mut root, center_key)?;
+            let mut reference = self
+                .client
+                .find_config(device, &mut root, "main/reflevel")?;
+            let mut span = if eco_iq {
+                let mut node = self.client.find_config(device, &mut root, span_key)?;
+                let bounds = self.client.get_config_info(device, &mut node)?;
+                crate::stream_geometry::validate_eco_span(
+                    span_hz,
+                    bounds.min_value,
+                    bounds.max_value,
+                )?;
+                Some(node)
+            } else if !explicit_raw {
+                // Raw mode does not necessarily have a span control.
+                self.client.find_config(device, &mut root, span_key).ok()
+            } else {
+                None
+            };
+            if trx {
+                let mut rf_center =
+                    self.client
+                        .find_config(device, &mut root, "main/centerfreqrx")?;
+                let bounds = self.client.get_config_info(device, &mut rf_center)?;
+                settings::validate_setting("RX center", center_frequency_hz, &bounds)?;
+                if !self.stream_active {
+                    // An explicit RX transceiver open must not energize the TX port.
+                    let mut tx =
+                        self.client
+                            .find_config(device, &mut root, "device/transmittermode")?;
+                    self.client.set_exact_string(device, &mut tx, "Off")?;
+                }
+                settings::set_transceiver_span(&self.client, device, &mut root, span_hz)?;
+                self.client.set_exact_float(
+                    device,
+                    &mut rf_center,
+                    center_frequency_hz,
+                    "RX center",
+                )?;
             }
+            self.client
+                .set_exact_float(device, &mut center, center_frequency_hz, center_key)?;
+            if let Some(ref mut node) = span {
+                self.client.set_config_float(device, node, span_hz)?;
+            }
+            self.client.set_exact_float(
+                device,
+                &mut reference,
+                reference_level_dbm,
+                "main/reflevel",
+            )?;
 
             if writes_raw_only_keys {
                 // Configure receiver channel (caller's selection, Rx1
@@ -3185,15 +3225,33 @@ impl NativeSdkSource {
             let gain_info = self.client.get_config_info(device, &mut gain)?;
             validate_tx_gain_db(trans_gain_db, gain_info.min_value, gain_info.max_value)?;
 
+            // On ECO the hardware span and the IQ packet rate are independent.
+            // Narrower spans accept SendPacket but produce no RF (OnAir #538).
+            let eco = self
+                .open_mode
+                .as_ref()
+                .is_some_and(|m| m.as_open_string() == "spectranv6eco/iqtransmitter");
+            let span_hz = if eco {
+                sample_rate_hz.max(20e6)
+            } else {
+                sample_rate_hz
+            };
+            settings::validate_setting(
+                "TX center",
+                center_frequency_hz,
+                &self.client.get_config_info(device, &mut center)?,
+            )?;
+            settings::validate_setting(
+                "TX span",
+                span_hz,
+                &self.client.get_config_info(device, &mut span)?,
+            )?;
             self.client
-                .set_config_float(device, &mut center, center_frequency_hz)?;
-            info!("Set TX center frequency to {} Hz", center_frequency_hz);
+                .set_exact_float(device, &mut center, center_frequency_hz, "TX center")?;
             self.client
-                .set_config_float(device, &mut span, sample_rate_hz)?;
-            info!("Set TX sample rate to {} Hz", sample_rate_hz);
+                .set_exact_float(device, &mut span, span_hz, "TX span")?;
             self.client
-                .set_config_float(device, &mut gain, trans_gain_db)?;
-            info!("Set TX gain to {} dB", trans_gain_db);
+                .set_exact_float(device, &mut gain, trans_gain_db, "TX gain")?;
 
             Ok(())
         }
@@ -3485,20 +3543,11 @@ impl NativeSdkSource {
 
     /// Read up to `max_samples` complex IQ pairs from the device.
     ///
-    /// **Magnitude scaling differs by open mode.** Comparing the official
-    /// samples:
-    /// - `spectranv6eco/iqreceiver` (IQReceiverEco.cpp:48):
-    ///   `int(packet.fp32[...] * 5 * 1000)` clamped to ±50 → full-scale
-    ///   roughly ±10 mV with the receiver in iqreceiver mode.
-    /// - `spectranv6/raw` (RawIQ.cpp:48):
-    ///   `int(packet.fp32[...] * 50 * 1000)` clamped to ±50 → full-scale
-    ///   roughly ±1 mV (10× tighter).
-    ///
-    /// In other words the f32 components are in volts but the front-end
-    /// digital gain depends on the open mode. Callers that need
-    /// physically-meaningful magnitudes must consult the open mode (see
-    /// [`Self::open_mode`]); SDR applications's DJI detector is amplitude-
-    /// relative so this is informational here.
+    /// Native IQ is passed through without amplitude normalization. On a
+    /// V6 ECO 150XA-6 the SDK's raw and IQ receiver scales agree, with
+    /// nominal dBm = 10 log10(mean(|IQ|²)). Do not apply a 50-ohm voltage
+    /// conversion to those samples. Other models and HTTP units may differ.
+    /// This convention does not certify the device's calibration.
     ///
     /// # Carry-over
     ///
@@ -5360,6 +5409,7 @@ mod tests {
             drop_events: 0,
             overrun_pending: false,
             last_packet_end_time_s: 0.0,
+            original_dc: None,
             device_query_lock: std::sync::Mutex::new(()),
         };
 

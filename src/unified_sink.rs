@@ -81,8 +81,8 @@ impl UnifiedSink {
     /// here, before a sink exists.
     ///
     /// Compile-time only: `true` means this binary carries the TX code,
-    /// not that the attached device has a transmitter. A V6 ECO does
-    /// not, and nothing here can tell.
+    /// not that the attached device has a transmitter. ECO hardware
+    /// may have a licensed transmitter, depending on the model.
     pub const fn tx_supported() -> bool {
         cfg!(all(
             feature = "native-sdk",
