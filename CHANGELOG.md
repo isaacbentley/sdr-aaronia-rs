@@ -4,10 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.17.0] - 2026-12-21
+
+### Native SDK
+
 - Native spectra represent missing bins as negative infinity. A missing measurement can no longer become a 0 dBm peak.
 - Expose sweep frequency bounds, mean time per spectrum, USB SuperSpeed status, packet warning counts and the applied ECO receiver offset.
 - Automatically separate the RF and demodulator centers on explicit ECO receive-only transceiver opens when the band fits. Keep TX off.
 - Expose `DRIVER_VERSION` for capture metadata.
+
+Consumers of `read_spectra` should exclude non-finite bins from averages and visit counts while retaining their frequency positions. Existing IQ receiver opens keep their original tuning behavior.
+
+The changes were tested with the mock SDK and checked for Windows. Physical SPECTRAN testing is pending.
 
 ## [v0.16.1] - 2026-12-21
 
