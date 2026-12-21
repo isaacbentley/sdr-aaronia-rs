@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.16.1] - 2026-12-21
+
+- This release includes the [v0.16.0 native SDK changes](https://github.com/isaacbentley/sdr-aaronia-rs/blob/v0.16.1/CHANGELOG.md#v0160---2026-12-21), including ultra-fast hardware sweeps, ECO DC correction and fixes for device selection, HF tuning and TX bandwidth. The dependency check stopped the v0.16.0 release before publication.
+- Require `serde_json` 1.0.157 or newer for the HTTP client and update the lockfile to use Serde 1.0.230 and `pin-project-lite` 0.2.19.
+
 ## [v0.16.0] - 2026-12-21
 
 ### Native SDK
