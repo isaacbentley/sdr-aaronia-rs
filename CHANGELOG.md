@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.17.1] - 2026-12-22
+
+### Performance
+
+- Speed up native Rx12 delivery by separating the samples requested by the caller from the remainder saved for the next read. Keep padded packet handling and replace non-finite IQ components individually.
+- Convert binary Int16, Float16 and Float32 spectrum, histogram and category payloads in batches.
+- Process adjacent pairs and rows together in the last step of the inverse wavelet transform for compressed spectra.
+
+The public API and CPU requirements are unchanged. Tests used synthetic data and the mock SDK. Physical SPECTRAN testing is pending.
+
 ## [v0.17.0] - 2026-12-21
 
 ### Native SDK

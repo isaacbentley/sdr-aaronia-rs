@@ -212,6 +212,28 @@ impl Decompressor {
         num_cols: usize,
     ) {
         let sqrt_half = (0.5f32).sqrt();
+        // At the last level the horizontal pairs and the two input rows
+        // are contiguous. Both halves of each butterfly must read the
+        // original inputs before either result is reused.
+        if sx == 2 && sy == 1 && dxy == 1 && num_cols.is_multiple_of(2) {
+            for pair in data.as_chunks_mut::<2>().0 {
+                let [s, t] = *pair;
+                *pair = [sqrt_half * (s + t), sqrt_half * (s - t)];
+            }
+            return;
+        }
+        if sx == 1 && sy == 2 && dxy == num_cols {
+            for rows in data.chunks_exact_mut(2 * num_cols) {
+                let (first, second) = rows.split_at_mut(num_cols);
+                for (a, b) in first.iter_mut().zip(second) {
+                    let (s, t) = (*a, *b);
+                    *a = sqrt_half * (s + t);
+                    *b = sqrt_half * (s - t);
+                }
+            }
+            return;
+        }
+
         let num_rows = data.len() / num_cols;
 
         // Iterate over rows properly (y represents row indices, not flat array indices)
@@ -484,6 +506,33 @@ mod tests {
 
         assert_eq!(data.len(), 16);
         // Wavelet transform should complete without errors
+    }
+
+    #[test]
+    fn final_wavelet_pairs_match_strided_reference_on_rectangular_grids() {
+        let dec = Decompressor::new();
+        let scale = 0.5f32.sqrt();
+        for (rows, cols) in [(1, 1024), (2, 257), (17, 258), (18, 510), (64, 1024)] {
+            let mut actual: Vec<f32> = (0..rows * cols)
+                .map(|k| ((k * 31 % 999) as f32 - 500.) / 23.)
+                .collect();
+            let mut expected = actual.clone();
+            for (sx, sy, stride) in [(2, 1, 1), (1, 2, cols)] {
+                if rows % sy != 0 || cols % sx != 0 {
+                    continue;
+                }
+                for y in (0..rows).step_by(sy) {
+                    for x in (0..cols).step_by(sx) {
+                        let i = y * cols + x;
+                        let (a, b) = (expected[i], expected[i + stride]);
+                        expected[i] = scale * (a + b);
+                        expected[i + stride] = scale * (a - b);
+                    }
+                }
+                dec.wave_transform_step(&mut actual, sx, sy, stride, cols);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

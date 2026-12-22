@@ -1607,39 +1607,37 @@ impl StreamParser {
 
         let data_to_parse: &[u8] = &data_to_parse;
 
-        // For spectrum data, convert to complex with real values and zero imaginary
-        // One scalar per sample here, half the bytes of an IQ pair.
-        let bytes_per_scalar = (self.format.iq_bytes_per_sample().unwrap_or(2) / 2).max(1);
-        let mut samples = Vec::with_capacity(data_to_parse.len() / bytes_per_scalar);
-
-        match self.format {
+        // Spectra, histograms and categories all carry one real component
+        // per bin. Slice iterators keep the output length known up front.
+        let real = |v: f32| Complex32::new(if v.is_finite() { v } else { 0.0 }, 0.0);
+        let samples = match self.format {
             StreamFormat::Int16 => {
                 let scale = self.int16_decode_scale(metadata);
-                for chunk in data_to_parse.as_chunks::<2>().0 {
-                    let val_raw = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    let val = val_raw as f32 * scale;
-                    samples.push(Complex32::new(val, 0.0));
-                }
+                data_to_parse
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&raw| Complex32::new(i16::from_le_bytes(raw) as f32 * scale, 0.0))
+                    .collect()
             }
-            StreamFormat::Float16 => {
-                for chunk in data_to_parse.as_chunks::<2>().0 {
-                    let val = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
-                    samples.push(Complex32::new(if val.is_finite() { val } else { 0.0 }, 0.0));
-                }
-            }
-            StreamFormat::Float32 => {
-                for chunk in data_to_parse.as_chunks::<4>().0 {
-                    let val = f32::from_le_bytes(*chunk);
-                    samples.push(Complex32::new(if val.is_finite() { val } else { 0.0 }, 0.0));
-                }
-            }
+            StreamFormat::Float16 => data_to_parse
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&raw| real(f16::from_le_bytes(raw).to_f32()))
+                .collect(),
+            StreamFormat::Float32 => data_to_parse
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&raw| real(f32::from_le_bytes(raw)))
+                .collect(),
             StreamFormat::Json => {
                 return Err(Error::Protocol(
                     "Binary spectrum parsing not applicable for JSON format".to_string(),
                 ));
             }
-        }
-
+        };
         Ok(samples)
     }
 
@@ -2343,6 +2341,56 @@ mod tests {
         format!(
             r#"{{"startTime":0.0,"endTime":1.0,"startFrequency":0.0,"endFrequency":1.0,"samples":{samples_field},"unit":"volt","payload":"iq","minPower":0,"maxPower":1,"sampleSize":2}}"#
         )
+    }
+
+    #[test]
+    fn spectrum_bins_match_scalar_values_with_unaligned_payloads() {
+        let mut meta: PacketMetadata = serde_json::from_str(&packet_metadata_json("257")).unwrap();
+        meta.payload = PayloadType::Spectra;
+        meta.scale = Some(16384.);
+        for format in [
+            StreamFormat::Int16,
+            StreamFormat::Float16,
+            StreamFormat::Float32,
+        ] {
+            let parser = StreamParser::new(format, None).unwrap();
+            let mut data = vec![0xff];
+            let mut expected = Vec::new();
+            for i in 0..257 {
+                let value = match format {
+                    StreamFormat::Int16 => {
+                        let x = (i as i16).wrapping_mul(257);
+                        data.extend_from_slice(&x.to_le_bytes());
+                        f32::from(x) / 16384.
+                    }
+                    StreamFormat::Float16 => {
+                        let x = f16::from_bits((i as u16).wrapping_mul(255));
+                        data.extend_from_slice(&x.to_le_bytes());
+                        x.to_f32()
+                    }
+                    StreamFormat::Float32 => {
+                        let x = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.5, 0.75][i % 5];
+                        data.extend_from_slice(&x.to_le_bytes());
+                        x
+                    }
+                    StreamFormat::Json => unreachable!(),
+                };
+                expected.push(Complex32::new(
+                    if value.is_finite() { value } else { 0.0 },
+                    0.,
+                ));
+            }
+            assert_eq!(
+                parser.parse_spectrum_samples(&meta, &data[1..]).unwrap(),
+                expected
+            );
+            assert!(
+                parser
+                    .parse_spectrum_samples(&meta, &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

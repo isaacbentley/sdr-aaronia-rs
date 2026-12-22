@@ -4312,32 +4312,20 @@ impl NativeSdkSource {
                     } else {
                         &[]
                     };
-                    let pairs =
-                        match crate::utils::deinterleave_dual_iq(floats, packet_samples, stride) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                self.drop_events += 1;
-                                self.overrun_pending = true;
-                                self.client.consume_packets(device, 0, 1)?;
-                                return Err(e);
-                            }
-                        };
-
-                    let sanitize = |c: Complex32| {
-                        Complex32::new(
-                            if c.re.is_finite() { c.re } else { 0.0 },
-                            if c.im.is_finite() { c.im } else { 0.0 },
-                        )
-                    };
-                    let (to_caller, _to_carry) = split_packet(packet_samples, remaining);
-                    for (i, (a, b)) in pairs.enumerate() {
-                        let (a, b) = (sanitize(a), sanitize(b));
-                        if i < to_caller {
-                            rx1.push(a);
-                            rx2.push(b);
-                        } else {
-                            self.dual_sample_buffer.push_back((a, b));
-                        }
+                    let (to_caller, _) = split_packet(packet_samples, remaining);
+                    if let Err(e) = crate::utils::append_dual_iq(
+                        floats,
+                        packet_samples,
+                        stride,
+                        to_caller,
+                        rx1,
+                        rx2,
+                        &mut self.dual_sample_buffer,
+                    ) {
+                        self.drop_events += 1;
+                        self.overrun_pending = true;
+                        self.client.consume_packets(device, 0, 1)?;
+                        return Err(e);
                     }
                     added_to_caller = to_caller;
                 }
