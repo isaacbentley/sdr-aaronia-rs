@@ -185,6 +185,61 @@ pub fn deinterleave_dual_iq<'a>(
     }))
 }
 
+/// The SDK normally packs Rx12 into groups of four. Validate the entire
+/// packet first, then write the contiguous prefix without a per-sample
+/// capacity or spill check. Padded packets can omit the final padding.
+#[cfg(any(
+    test,
+    all(
+        feature = "native-sdk",
+        any(target_os = "windows", target_os = "linux"),
+        target_pointer_width = "64"
+    )
+))]
+pub(crate) fn append_dual_iq(
+    floats: &[f32],
+    samples: usize,
+    stride: usize,
+    to_caller: usize,
+    rx1: &mut Vec<num_complex::Complex32>,
+    rx2: &mut Vec<num_complex::Complex32>,
+    carry: &mut std::collections::VecDeque<(num_complex::Complex32, num_complex::Complex32)>,
+) -> Result<()> {
+    use num_complex::Complex32;
+    fn clean(v: f32) -> f32 {
+        if v.is_finite() { v } else { 0.0 }
+    }
+    fn sanitize(c: Complex32) -> Complex32 {
+        Complex32::new(clean(c.re), clean(c.im))
+    }
+    let pairs = deinterleave_dual_iq(floats, samples, stride)?;
+    let take = to_caller.min(samples);
+    if stride == 4 {
+        let frames = floats[..take * 4].as_chunks::<4>().0;
+        rx1.extend(
+            frames
+                .iter()
+                .map(|v| Complex32::new(clean(v[0]), clean(v[1]))),
+        );
+        rx2.extend(
+            frames
+                .iter()
+                .map(|v| Complex32::new(clean(v[2]), clean(v[3]))),
+        );
+        carry.extend(pairs.skip(take).map(|(x, y)| (sanitize(x), sanitize(y))));
+    } else {
+        let mut pairs = pairs.map(|(x, y)| (sanitize(x), sanitize(y)));
+        rx1.reserve(take);
+        rx2.reserve(take);
+        for (x, y) in pairs.by_ref().take(take) {
+            rx1.push(x);
+            rx2.push(y);
+        }
+        carry.extend(pairs);
+    }
+    Ok(())
+}
+
 /// Parse frequency strings with units (e.g., "146.52M", "2.4G", "162.5k")
 ///
 /// Supports common RF units:
@@ -1008,6 +1063,55 @@ mod tests {
         // what this crate reads. "Rx1+Rx2" would deliver two separate
         // streams and silently break the deinterleave.
         assert_eq!(RxChannel::Rx1And2.as_config_str(), "Rx12");
+    }
+
+    #[test]
+    fn dual_packet_preserves_prefix_and_carry_and_sanitizes_each_component() {
+        use num_complex::Complex32 as C;
+        use std::collections::VecDeque;
+
+        let sentinel = C::new(-20., 3.);
+        let expected = [
+            (C::new(0., 2.), C::new(3., 0.)),
+            (C::new(5., 0.), C::new(0., 8.)),
+            (C::new(-9., 10.), C::new(11., -12.)),
+        ];
+        for stride in [4, 5, 8] {
+            let mut data = vec![42.; stride * 2 + 4];
+            data[..4].copy_from_slice(&[f32::NAN, 2., 3., f32::INFINITY]);
+            data[stride..stride + 4].copy_from_slice(&[5., f32::NEG_INFINITY, f32::NAN, 8.]);
+            data[2 * stride..].copy_from_slice(&[-9., 10., 11., -12.]);
+            for take in 0..=3 {
+                let mut a = vec![sentinel];
+                let mut b = vec![sentinel];
+                let mut carry = VecDeque::from([(sentinel, sentinel)]);
+                append_dual_iq(&data, 3, stride, take, &mut a, &mut b, &mut carry).unwrap();
+                assert_eq!((a[0], b[0]), (sentinel, sentinel));
+                assert_eq!(a.len(), take + 1);
+                assert_eq!(b.len(), take + 1);
+                assert!(
+                    a[1..]
+                        .iter()
+                        .copied()
+                        .zip(b[1..].iter().copied())
+                        .eq(expected[..take].iter().copied())
+                );
+                assert_eq!(carry.pop_front(), Some((sentinel, sentinel)));
+                assert!(carry.iter().eq(&expected[take..]));
+            }
+        }
+    }
+
+    #[test]
+    fn dual_packet_checks_dimensions_before_mutating_outputs() {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let mut carry = std::collections::VecDeque::new();
+        append_dual_iq(&[], 0, 4, 0, &mut a, &mut b, &mut carry).unwrap();
+        for (n, stride) in [(2, 3), (2, 4), (usize::MAX, 8)] {
+            assert!(append_dual_iq(&[0.; 7], n, stride, 1, &mut a, &mut b, &mut carry).is_err());
+        }
+        assert!(a.is_empty() && b.is_empty() && carry.is_empty());
     }
 
     #[test]
