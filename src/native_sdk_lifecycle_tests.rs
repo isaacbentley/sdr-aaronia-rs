@@ -779,6 +779,45 @@ fn a_dual_deadline_read_stops_at_a_retune() {
     assert_eq!(source.observed_center_frequency_hz(), Some(2_400e6));
 }
 
+/// Each read is dated by its first sample, carried tail or not, on both
+/// paths. The starts are exact in `double` seconds.
+#[test]
+fn a_read_is_dated_by_its_first_sample() {
+    const T0: i64 = 1_800_000_000_000_000_000;
+    for stride in [2, 4] {
+        let _guard = reset(&[]);
+        let mut source = source(true, true);
+        for start_s in [1_800_000_000.0, 1_800_000_000.5] {
+            queue(FakePacket {
+                times: (start_s, start_s),
+                ..FakePacket::iq(915e6, 1e6, stride, 8, 1.0)
+            });
+        }
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        for (count, first_ns) in [
+            (3, T0),
+            // Only the tail: a mono or dual pass returns it before polling.
+            (3, T0 + 3_000),
+            // Two carried, one from the second packet.
+            (3, T0 + 6_000),
+            (3, T0 + 500_001_000),
+        ] {
+            let (mut rx1, mut rx2) = (Vec::new(), Vec::new());
+            let deadline = std::time::Instant::now() + DEADLINE;
+            let n = unsafe {
+                if stride == 2 {
+                    source.read_samples_until(&mut rx1, count, deadline)
+                } else {
+                    source.read_samples_dual_until(&mut rx1, &mut rx2, count, deadline)
+                }
+            }
+            .unwrap();
+            assert_eq!(n, count);
+            assert_eq!(source.last_read_first_sample_ns(), Some(first_ns));
+        }
+    }
+}
+
 /// Nothing within the deadline is a timeout, as the unified read promises.
 #[test]
 fn a_deadline_read_with_nothing_queued_times_out() {

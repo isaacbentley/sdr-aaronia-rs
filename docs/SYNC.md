@@ -70,7 +70,8 @@ between them is measured rather than commanded.
    not controlled and does not need to be.
 
 3. **Timestamp everything.** Each packet carries device time.
-   `last_timestamp_ns()` reports the most recent one, and every
+   `last_read_first_sample_ns()` dates the first sample of the latest read,
+   `last_timestamp_ns()` reports the most recent packet, and every
    SoapySDR buffer comes back flagged `SOAPY_SDR_HAS_TIME`.
 
 4. **Align afterwards.** Compute the offset between the streams from

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.17.2] - 2026-12-26
+
+### Added
+
+- `SpectranSource::last_read_first_sample_ns` and `NativeSdkSource::last_read_first_sample_ns`: the device's time of the first sample that the most recent read returned, kept through samples held over between reads, gaps and rate changes. It is the device's clock as the stream states it, not UTC. `last_timestamp_ns` is unchanged.
+
+Tests used synthetic packets and the mock SDK. The native SDK path is Hardware-unverified.
+
 ## [v0.17.1] - 2026-12-22
 
 ### Performance
