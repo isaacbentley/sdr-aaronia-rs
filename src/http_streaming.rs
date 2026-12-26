@@ -358,7 +358,48 @@ pub struct StreamingSdrConfig {
     pub samples_per_packet: u64,
 }
 
+/// `coarse_ns` with its time of day replaced by `day_s`, seconds since UTC
+/// midnight, where the two agree within the coarse time's own resolution.
+///
+/// A live SpectranV6 header states both: `"startTime":1783032873.309269`,
+/// printed to the microsecond, and `"startTimeDay":82473.309268706`, the same
+/// instant's time of day with nanosecond digits. The vendor's own example
+/// shows an integer there (`17372`), so the finer value is used only where it
+/// is the coarse one's time of day: within [`DAY_TIME_AGREES_NS`], on the
+/// coarse time's own day or a neighbouring one (a time printed to the
+/// microsecond can round across midnight).
+fn refined_by_time_of_day(coarse_ns: i64, day_s: Option<f64>) -> Option<i64> {
+    const DAY_NS: i64 = 86_400_000_000_000;
+    // One second past the day's length, for a leap second.
+    let day_s = day_s.filter(|s| s.is_finite() && (0.0..86_401.0).contains(s))?;
+    // At most 8.64e13: a whole number of nanoseconds that an `f64` holds exactly.
+    let of_day_ns = (day_s * 1e9).round() as i64;
+    let midnight_ns = coarse_ns.div_euclid(DAY_NS).checked_mul(DAY_NS)?;
+    [0, -DAY_NS, DAY_NS]
+        .into_iter()
+        .filter_map(|shift| midnight_ns.checked_add(shift)?.checked_add(of_day_ns))
+        .find(|fine_ns| (fine_ns - coarse_ns).abs() <= DAY_TIME_AGREES_NS)
+}
+
+/// How far a time of day may lie from the time it refines: the microsecond
+/// that `startTime` is printed to, rounded either way or cut, and the
+/// ~0.24 µs an `f64` resolves at a Unix-epoch magnitude.
+const DAY_TIME_AGREES_NS: i64 = 2_500;
+
 impl PacketMetadata {
+    /// The packet's start, nanoseconds since the Unix epoch, at the finest
+    /// resolution the header states: `startTime`, refined by `startTimeDay`
+    /// where that is the same instant's time of day (nanosecond digits on
+    /// live SpectranV6 hardware). `None` where `startTime` is not a
+    /// representable time.
+    ///
+    /// Resolution is not accuracy: it is the device's clock as the stream
+    /// states it.
+    pub fn start_time_ns(&self) -> Option<i64> {
+        let coarse_ns = crate::utils::epoch_seconds_to_nanos(self.start_time)?;
+        Some(refined_by_time_of_day(coarse_ns, self.start_time_day).unwrap_or(coarse_ns))
+    }
+
     /// The rate this packet reports, in Hz: `sampleFrequency` when the
     /// header carries it, else `samples / duration`, else `0.0`.
     ///
@@ -2926,6 +2967,43 @@ mod tests {
     /// The header below is byte-for-byte from a real capture (binary
     /// payload shortened).
     #[test]
+    fn a_time_of_day_refines_the_start_only_where_it_is_the_same_instant() {
+        // The live header's pair: the microsecond print is the nanosecond value, rounded.
+        let coarse = crate::utils::epoch_seconds_to_nanos(1783032873.309269).unwrap();
+        assert_eq!(
+            refined_by_time_of_day(coarse, Some(82473.309268706)),
+            Some(1_783_032_873_309_268_706)
+        );
+        // Absent, not a number, negative, past a day, or another time altogether: not used.
+        for day_s in [
+            None,
+            Some(f64::NAN),
+            Some(-1.0),
+            Some(86_401.0),
+            Some(17372.0),
+            Some(82473.309272),
+        ] {
+            assert_eq!(refined_by_time_of_day(coarse, day_s), None, "{day_s:?}");
+        }
+        // A start printed to the microsecond can round across midnight, either way.
+        const DAY_NS: i64 = 86_400_000_000_000;
+        let midnight = 20_637 * DAY_NS;
+        assert_eq!(
+            refined_by_time_of_day(midnight, Some(86_399.999_999_600)),
+            Some(midnight - 400)
+        );
+        assert_eq!(
+            refined_by_time_of_day(midnight - 1_000, Some(0.000_000_300)),
+            Some(midnight + 300)
+        );
+        // Before 1970 the day still begins at a midnight.
+        assert_eq!(
+            refined_by_time_of_day(-DAY_NS + 5_000_000, Some(0.005_000_100)),
+            Some(-DAY_NS + 5_000_100)
+        );
+    }
+
+    #[test]
     fn test_metadata_accepts_partial_antenna_from_real_device() {
         let header = r#"{"startTime":1783032873.309269,"endTime":1783032873.310336,"startTimeDay":82473.309268706,"endTimeDay":82473.310335372,"startFrequency":175423838.71,"endFrequency":224575838.71,"sampleFrequency":61439951.213,"minPower":-2,"maxPower":2,"sampleSize":2,"sampleDepth":1,"payload":"iq","unit":"volt","antenna":{"name":""},"scale":16384,"samples":2}"#;
         let mut payload = header.as_bytes().to_vec();
@@ -2942,6 +3020,11 @@ mod tests {
             "real-device header with partial antenna must decode"
         );
         assert_eq!(packets[0].samples.len(), 2);
+        // The start is dated by the header's time of day, to the nanosecond it states.
+        assert_eq!(
+            packets[0].metadata.start_time_ns(),
+            Some(1_783_032_873_309_268_706)
+        );
         let antenna = packets[0].metadata.antenna.as_ref().unwrap();
         assert_eq!(antenna.name, "");
         assert_eq!(

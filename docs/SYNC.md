@@ -100,6 +100,11 @@ resolves far below one sample period, and the timestamps only have to be
 good enough to identify which samples to correlate. Build the geometry
 on the correlation, and use the timestamps to get there.
 
+On the HTTP stream a live SpectranV6 also states each packet's time of
+day with nanosecond digits (`startTimeDay`), finer than the microsecond
+that `startTime` is printed to. `last_read_first_sample_ns` uses it where
+the two are the same instant.
+
 The per-packet stream timestamps are the better of the two clocks for
 this. GPS time is for disciplining and for wall-clock labelling.
 

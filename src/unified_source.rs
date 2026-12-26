@@ -296,8 +296,7 @@ async fn forward_http_stream(
                     }
                 }
                 let after_break = std::mem::take(&mut break_pending) && delivered_any;
-                let timestamp_ns =
-                    crate::utils::epoch_seconds_to_nanos(packet.metadata.start_time).unwrap_or(0);
+                let timestamp_ns = packet.metadata.start_time_ns().unwrap_or(0);
                 let center_hz = packet.sdr_config.center_frequency_hz;
                 let rate_hz = packet.sdr_config.sample_rate_hz;
                 // Room for this packet's samples, which the read that takes
@@ -1787,10 +1786,12 @@ impl SpectranSource {
     ///
     /// It is the device's clock, not UTC. Whether that clock is disciplined
     /// (GPS) is a separate question, answered by the device's `clock_source`
-    /// and `gps_mode` settings. The HTTP server prints its times to the
-    /// microsecond, and the SDK's `double` seconds are quantised near 240 ns
-    /// at present-day values, so nanosecond units are not nanosecond
-    /// accuracy.
+    /// and `gps_mode` settings. The HTTP server prints `startTime` to the
+    /// microsecond; where a header also states the time of day
+    /// (`startTimeDay`, nanosecond digits on live hardware) that finer value
+    /// is used ([`crate::http_streaming::PacketMetadata::start_time_ns`]).
+    /// The SDK's `double` seconds are quantised near 240 ns at present-day
+    /// values. Nanosecond units are not nanosecond accuracy.
     ///
     /// Unlike [`Self::last_timestamp_ns`], which describes the last packet
     /// received, this follows samples held over from one read to the next.

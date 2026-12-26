@@ -118,7 +118,7 @@ The stream server supports multiple data formats for high-performance streaming:
 | :--- | :--- | :--- |
 | `startTime` | Start time of the packet in seconds since the Unix epoch | `double` (e.g., `1501163970.1396854`) |
 | `endTime` | End time of the packet in seconds since the Unix epoch | `double` (e.g., `1501163970.140799`) |
-| `startTimeDay` / `endTimeDay` | Day component of the packet timestamps, present in live-device headers | `integer` |
+| `startTimeDay` / `endTimeDay` | Day component of the packet timestamps, present in live-device headers. The vendor's example shows an integer; a live SpectranV6 sends the time of day, seconds since UTC midnight with nanosecond digits (`82473.309268706` beside `"startTime":1783032873.309269`). Where it is the same instant's time of day, `PacketMetadata::start_time_ns` uses it for the packet's start. | `integer` or `double` |
 | `unit` | Unit of the sample values | `string` (e.g., `"dbm"`, `"generic"`, `"percentage"`) |
 | `payload` | Payload type of the packet | `string` (e.g., `"spectra"`, `"iq"`, `"histogram"`) |
 | `minPower` | Minimum power in dBm | `integer` (e.g., `-95`, `-2`, `-165`); this crate parses it as `i32` |

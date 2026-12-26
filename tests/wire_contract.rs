@@ -148,6 +148,13 @@ fn packet_metadata_parses_the_documented_header_including_optionals() {
     );
     assert_eq!(meta.start_time_day, Some(17372.0), "startTimeDay");
     assert_eq!(meta.end_time_day, Some(17372.0), "endTimeDay");
+    // The vendor's example states a whole number there, which is not this start's time of day: the start
+    // keeps `startTime`'s own resolution.
+    assert_eq!(
+        meta.start_time_ns(),
+        sdr_aaronia_rs::utils::epoch_seconds_to_nanos(meta.start_time),
+        "startTimeDay that is not a time of day must not move the start"
+    );
     assert_eq!(meta.sample_depth, Some(1), "sampleDepth");
     assert_eq!(meta.scale, Some(16384.0), "scale");
 }
