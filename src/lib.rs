@@ -103,6 +103,16 @@ pub mod sdk_source;
 #[cfg_attr(docsrs, doc(cfg(feature = "native-sdk")))]
 pub mod sdk_sink;
 
+#[cfg(any(
+    all(feature = "http", feature = "file"),
+    all(
+        feature = "native-sdk",
+        any(target_os = "windows", target_os = "linux"),
+        target_pointer_width = "64"
+    )
+))]
+mod sample_clock;
+
 #[cfg(all(
     feature = "native-sdk",
     any(target_os = "windows", target_os = "linux"),

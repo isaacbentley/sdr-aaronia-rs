@@ -70,7 +70,9 @@ between them is measured rather than commanded.
    not controlled and does not need to be.
 
 3. **Timestamp everything.** Each packet carries device time.
-   `last_timestamp_ns()` reports the most recent one, and every
+   `last_read_first_sample_ns()` dates the first sample of the most recent
+   read (`None` when that read returned no samples),
+   `last_timestamp_ns()` reports the most recent packet, and every
    SoapySDR buffer comes back flagged `SOAPY_SDR_HAS_TIME`.
 
 4. **Align afterwards.** Compute the offset between the streams from
@@ -98,6 +100,11 @@ not the floor for the technique: cross-correlating a common signal
 resolves far below one sample period, and the timestamps only have to be
 good enough to identify which samples to correlate. Build the geometry
 on the correlation, and use the timestamps to get there.
+
+On the HTTP stream a live SpectranV6 also states each packet's time of
+day with nanosecond digits (`startTimeDay`), finer than the microsecond
+that `startTime` is printed to. `last_read_first_sample_ns` and, on HTTP,
+`last_timestamp_ns` use it where the two are the same instant.
 
 The per-packet stream timestamps are the better of the two clocks for
 this. GPS time is for disciplining and for wall-clock labelling.

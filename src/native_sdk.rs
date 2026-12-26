@@ -23,6 +23,7 @@ use std::os::windows::ffi::OsStrExt;
 // `tracing`, not `log`: the rest of the crate emits tracing events, and a
 // split ecosystem meant SDK-path logs vanished for tracing-only
 // subscribers.
+use crate::sample_clock::SampleClock;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::raw::{c_char, c_void};
@@ -1867,6 +1868,11 @@ pub struct NativeSdkSource {
     /// holds samples of another geometry stops before draining it, the
     /// same way it stops before a queued packet of another geometry.
     carry_geometry: Option<crate::stream_geometry::IqGeometry>,
+    /// The times of the carried samples. A stream is latched to one read
+    /// path, so one clock serves whichever carry buffer is in use.
+    sample_clock: SampleClock,
+    /// What [`Self::last_read_first_sample_ns`] answers.
+    last_read_first_sample_ns: Option<i64>,
     /// Which read path this streaming session uses, latched on the
     /// first successful read call and cleared by
     /// [`Self::stop_streaming`]. Mixing `read_samples` and
@@ -2055,6 +2061,8 @@ impl NativeSdkSource {
             sample_buffer: VecDeque::new(),
             dual_sample_buffer: VecDeque::new(),
             carry_geometry: None,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             read_mode: None,
             receiver_clock_hz: None,
             observed_sample_rate_hz: None,
@@ -2820,11 +2828,27 @@ impl NativeSdkSource {
             )?;
             let info = self.client.get_config_info(device, &mut span)?;
             crate::stream_geometry::validate_eco_span(hz, info.min_value, info.max_value)?;
-            if trx {
+            // What is only read comes first, so that a failed read drops
+            // nothing.
+            let demod_center = if trx {
                 let mut demod =
                     self.client
                         .find_config(device, &mut root, "main/demodcenterfreq")?;
-                let center = self.client.get_config_float(device, &mut demod)?;
+                Some(self.client.get_config_float(device, &mut demod)?)
+            } else {
+                None
+            };
+            // From here the device is written to. Forget the samples carried
+            // from before, and the time of the last read, first: a write that
+            // fails part way leaves the device on another span all the same.
+            // (A call below that fails before its own first write drops them
+            // too: a few samples lost, never samples of the old span handed
+            // back.)
+            self.sample_buffer.clear();
+            self.dual_sample_buffer.clear();
+            self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
+            if let Some(center) = demod_center {
                 settings::set_transceiver_span(&self.client, device, &mut root, hz)?;
                 self.instrument.receiver_offset_hz = Some(settings::tune_rf_center(
                     &self.client,
@@ -2841,8 +2865,6 @@ impl NativeSdkSource {
                     "requested demodulator span {hz}, device applied {applied}"
                 )));
             }
-            self.sample_buffer.clear();
-            self.dual_sample_buffer.clear();
             Ok(applied)
         }
     }
@@ -3057,6 +3079,15 @@ impl NativeSdkSource {
             } else {
                 None
             };
+            // From here the device is written to. Drop the samples carried
+            // from before this reconfiguration, and the time of the last read,
+            // first: the next read must not hand back samples of the previous
+            // frequency or rate, also when a later write fails and the device
+            // is left part way.
+            self.sample_buffer.clear();
+            self.dual_sample_buffer.clear();
+            self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
             if trx {
                 if !self.stream_active {
                     // An explicit RX transceiver open must not energize the TX port.
@@ -3188,11 +3219,6 @@ impl NativeSdkSource {
                     decimation_index(factor)? as i64,
                 )?;
             }
-            // Drop any carried-over samples from before this reconfiguration/retune
-            // so the next read does not hand back stale samples from the previous
-            // frequency or sample rate.
-            self.sample_buffer.clear();
-            self.dual_sample_buffer.clear();
             info!("IQ Receiver configuration completed");
             Ok(())
         }
@@ -3376,6 +3402,23 @@ impl NativeSdkSource {
     /// dropped or time-discontinuity flag. Clears on read.
     pub fn take_overrun(&mut self) -> bool {
         std::mem::take(&mut self.overrun_pending)
+    }
+
+    /// The device's time, in nanoseconds since the Unix epoch as the stream
+    /// states it, of the first sample that the most recent read returned; the
+    /// two channels of a dual read share it. `None` when that read returned no
+    /// samples (it returned `Ok(0)`, failed or timed out), before any read,
+    /// after [`Self::stop_streaming`], a retune or a span change until the
+    /// next read that returns samples, and where the packet holding that
+    /// sample stated no valid time (or, for a sample that is not the packet's
+    /// first, no usable sample rate).
+    ///
+    /// It is the device's clock as the stream states it, not UTC; see
+    /// `SpectranSource::last_read_first_sample_ns`.
+    ///
+    /// Hardware-unverified.
+    pub fn last_read_first_sample_ns(&self) -> Option<i64> {
+        self.last_read_first_sample_ns
     }
 
     /// End time of the most recent packet in nanoseconds since the
@@ -3642,8 +3685,16 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let mut span = ReadGeometry::Open;
-        unsafe { self.read_samples_span(buffer, max_samples, poll_budget, &mut span) }
+        let mut first_ns = None;
+        let count = unsafe {
+            self.read_samples_span(buffer, max_samples, poll_budget, &mut span, &mut first_ns)?
+        };
+        if count > 0 {
+            self.last_read_first_sample_ns = first_ns;
+        }
+        Ok(count)
     }
 
     /// Append up to `max_samples` samples, polling the device until
@@ -3665,14 +3716,17 @@ impl NativeSdkSource {
         max_samples: usize,
         deadline: std::time::Instant,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let start_len = buffer.len();
         let mut span = ReadGeometry::Open;
+        let mut first_ns = None;
         loop {
             // Bound each poll by what is left of the deadline, so a zero
             // timeout drains without waiting.
             let budget = deadline.saturating_duration_since(std::time::Instant::now());
             let want = max_samples - (buffer.len() - start_len);
-            let n = unsafe { self.read_samples_span(buffer, want, budget, &mut span)? };
+            let n =
+                unsafe { self.read_samples_span(buffer, want, budget, &mut span, &mut first_ns)? };
             let total = buffer.len() - start_len;
             if total >= max_samples
                 || span == ReadGeometry::Boundary
@@ -3681,6 +3735,9 @@ impl NativeSdkSource {
             {
                 if total == 0 && max_samples > 0 {
                     return Err(read_deadline_error("samples"));
+                }
+                if total > 0 {
+                    self.last_read_first_sample_ns = first_ns;
                 }
                 return Ok(total);
             }
@@ -3698,6 +3755,7 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
         span: &mut ReadGeometry,
+        first_ns: &mut Option<i64>,
     ) -> Result<usize> {
         unsafe {
             if !self.stream_active {
@@ -3735,6 +3793,10 @@ impl NativeSdkSource {
                     *span = ReadGeometry::Boundary;
                     return Ok(0);
                 }
+                if *span == ReadGeometry::Open {
+                    *first_ns = self.sample_clock.next_sample_ns();
+                }
+                self.sample_clock.advance(from_carry);
                 buffer.extend(self.sample_buffer.drain(0..from_carry));
                 self.commit_carry_geometry(span);
             }
@@ -3987,6 +4049,19 @@ impl NativeSdkSource {
                     got_packet = true;
                     samples_read += added_to_caller;
                     remaining -= added_to_caller;
+                    // The carry was empty, so this packet is the clock's next.
+                    // A start that is not representable becomes 0 here, and
+                    // `push` takes any start of 0 or less as no time, so no
+                    // packet is dated 1970.
+                    self.sample_clock.push(
+                        crate::utils::epoch_seconds_to_nanos(packet.start_time).unwrap_or(0),
+                        packet.step_frequency,
+                        added_to_caller + (self.sample_buffer.len() - prev_carry_len),
+                    );
+                    if *span == ReadGeometry::Open {
+                        *first_ns = self.sample_clock.next_sample_ns();
+                    }
+                    self.sample_clock.advance(added_to_caller);
                     self.observed_sample_rate_hz = geometry.map(|g| g.sample_rate_hz);
                     self.observed_bandwidth_hz = geometry.and_then(|g| g.bandwidth_hz);
                     self.observed_center_frequency_hz =
@@ -4075,8 +4150,23 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let mut span = ReadGeometry::Open;
-        unsafe { self.read_samples_dual_span(rx1, rx2, max_samples, poll_budget, &mut span) }
+        let mut first_ns = None;
+        let count = unsafe {
+            self.read_samples_dual_span(
+                rx1,
+                rx2,
+                max_samples,
+                poll_budget,
+                &mut span,
+                &mut first_ns,
+            )?
+        };
+        if count > 0 {
+            self.last_read_first_sample_ns = first_ns;
+        }
+        Ok(count)
     }
 
     /// The dual counterpart of [`Self::read_samples_until`]: up to
@@ -4092,12 +4182,16 @@ impl NativeSdkSource {
         max_samples: usize,
         deadline: std::time::Instant,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let start_len = rx1.len();
         let mut span = ReadGeometry::Open;
+        let mut first_ns = None;
         loop {
             let budget = deadline.saturating_duration_since(std::time::Instant::now());
             let want = max_samples - (rx1.len() - start_len);
-            let n = unsafe { self.read_samples_dual_span(rx1, rx2, want, budget, &mut span)? };
+            let n = unsafe {
+                self.read_samples_dual_span(rx1, rx2, want, budget, &mut span, &mut first_ns)?
+            };
             let total = rx1.len() - start_len;
             if total >= max_samples
                 || span == ReadGeometry::Boundary
@@ -4106,6 +4200,9 @@ impl NativeSdkSource {
             {
                 if total == 0 && max_samples > 0 {
                     return Err(read_deadline_error("sample pairs"));
+                }
+                if total > 0 {
+                    self.last_read_first_sample_ns = first_ns;
                 }
                 return Ok(total);
             }
@@ -4124,6 +4221,7 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
         span: &mut ReadGeometry,
+        first_ns: &mut Option<i64>,
     ) -> Result<usize> {
         unsafe {
             if !self.stream_active {
@@ -4155,6 +4253,10 @@ impl NativeSdkSource {
                     *span = ReadGeometry::Boundary;
                     return Ok(0);
                 }
+                if *span == ReadGeometry::Open {
+                    *first_ns = self.sample_clock.next_sample_ns();
+                }
+                self.sample_clock.advance(from_carry);
                 for (a, b) in self.dual_sample_buffer.drain(0..from_carry) {
                     rx1.push(a);
                     rx2.push(b);
@@ -4344,6 +4446,19 @@ impl NativeSdkSource {
                     got_packet = true;
                     pairs_read += added_to_caller;
                     remaining -= added_to_caller;
+                    // The carry was empty, so this packet is the clock's next.
+                    // A start that is not representable becomes 0 here, and
+                    // `push` takes any start of 0 or less as no time, so no
+                    // packet is dated 1970.
+                    self.sample_clock.push(
+                        crate::utils::epoch_seconds_to_nanos(packet.start_time).unwrap_or(0),
+                        packet.step_frequency,
+                        added_to_caller + (self.dual_sample_buffer.len() - prev_carry_len),
+                    );
+                    if *span == ReadGeometry::Open {
+                        *first_ns = self.sample_clock.next_sample_ns();
+                    }
+                    self.sample_clock.advance(added_to_caller);
                     self.observed_sample_rate_hz = geometry.map(|g| g.sample_rate_hz);
                     self.observed_bandwidth_hz = geometry.and_then(|g| g.bandwidth_hz);
                     self.observed_center_frequency_hz =
@@ -4443,6 +4558,8 @@ impl NativeSdkSource {
             self.sample_buffer.clear();
             self.dual_sample_buffer.clear();
             self.carry_geometry = None;
+            self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
             self.read_mode = None;
             self.observed_sample_rate_hz = None;
             self.observed_bandwidth_hz = None;
@@ -5452,6 +5569,8 @@ mod tests {
             sample_buffer: VecDeque::new(),
             dual_sample_buffer: VecDeque::new(),
             carry_geometry: None,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             read_mode: None,
             receiver_clock_hz: None,
             observed_sample_rate_hz: None,

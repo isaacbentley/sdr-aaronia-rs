@@ -10,6 +10,7 @@
 //! The goal is to provide a seamless developer experience where the
 //! underlying connection method is abstracted away.
 
+use crate::sample_clock::SampleClock;
 use crate::utils::{RECEIVER_CLOCKS_HZ, validate_iq_mode};
 use crate::{Error, Result};
 use num_complex::Complex32;
@@ -295,8 +296,7 @@ async fn forward_http_stream(
                     }
                 }
                 let after_break = std::mem::take(&mut break_pending) && delivered_any;
-                let timestamp_ns =
-                    crate::utils::epoch_seconds_to_nanos(packet.metadata.start_time).unwrap_or(0);
+                let timestamp_ns = packet.metadata.start_time_ns().unwrap_or(0);
                 let center_hz = packet.sdr_config.center_frequency_hz;
                 let rate_hz = packet.sdr_config.sample_rate_hz;
                 // Room for this packet's samples, which the read that takes
@@ -565,6 +565,12 @@ pub struct SpectranSource {
     /// gap is now put on a read boundary instead, exactly as a retune
     /// is, and this carries the flag to the read that starts there.
     sample_buffer_after_gap: bool,
+    /// The times of the samples in `sample_buffer` (HTTP): one anchor per
+    /// packet, holding exactly as many samples as the buffer does between
+    /// reads.
+    sample_clock: SampleClock,
+    /// What [`SpectranSource::last_read_first_sample_ns`] answers on HTTP.
+    last_read_first_sample_ns: Option<i64>,
     /// Capture frequency of the samples the most recent read returned —
     /// what the stream itself reported, not what was requested. Read it
     /// with [`SpectranSource::capture_frequency_hz`].
@@ -766,6 +772,8 @@ impl SpectranSource {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
 
@@ -1310,6 +1318,8 @@ impl SpectranSource {
                         task.abort();
                     }
                     self.sample_buffer.clear();
+                    self.sample_clock.clear();
+                    self.last_read_first_sample_ns = None;
                     self.pending_overrun = false;
                     self.init_http_source().await?;
                 }
@@ -1338,6 +1348,8 @@ impl SpectranSource {
         rx2: &mut Vec<Complex32>,
         max_samples: usize,
     ) -> Result<usize> {
+        // A read's time is its own; the native source dates its own reads.
+        self.last_read_first_sample_ns = None;
         match self.source_type {
             #[cfg(all(
                 feature = "native-sdk",
@@ -1388,6 +1400,7 @@ impl SpectranSource {
         max_samples: usize,
         timeout: Duration,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         match self.source_type {
             #[cfg(all(
                 feature = "native-sdk",
@@ -1448,6 +1461,8 @@ impl SpectranSource {
         max_samples: usize,
         timeout: Duration,
     ) -> Result<usize> {
+        // Set again only by a read that hands the caller samples.
+        self.last_read_first_sample_ns = None;
         let deadline = deadline_after(timeout);
         match self.source_type {
             SourceType::Http => {
@@ -1458,7 +1473,11 @@ impl SpectranSource {
                     .ok_or_else(|| Error::Config("HTTP receiver not initialized".to_string()))?;
 
                 let from_buffer = self.sample_buffer.len().min(max_samples);
+                // The time of the first sample this read returns.
+                let mut first_sample_ns = None;
                 if from_buffer > 0 {
+                    first_sample_ns = self.sample_clock.next_sample_ns();
+                    self.sample_clock.advance(from_buffer);
                     buffer.extend(self.sample_buffer.drain(0..from_buffer));
                     // These samples were stashed because they follow a
                     // gap; this is the read that begins with them, so
@@ -1500,6 +1519,11 @@ impl SpectranSource {
                             if let Some(budget) = &self.http_queue_budget {
                                 budget.add_permits(queue_cost(new_samples.len()) as usize);
                             }
+                            // The buffer is empty here, so this packet is
+                            // the clock's next, whether its samples are
+                            // returned now or stashed below.
+                            self.sample_clock
+                                .push(ts_ns, pkt_rate_hz, new_samples.len());
                             if dropped {
                                 if collected > 0 {
                                     // Put the gap on a boundary rather
@@ -1559,6 +1583,10 @@ impl SpectranSource {
                                 batch_rate_hz = pkt_rate_hz;
                             }
                             let needed = max_samples - collected;
+                            if collected == 0 {
+                                first_sample_ns = self.sample_clock.next_sample_ns();
+                            }
+                            self.sample_clock.advance(new_samples.len().min(needed));
                             if new_samples.len() <= needed {
                                 collected += new_samples.len();
                                 buffer.append(&mut new_samples);
@@ -1601,6 +1629,7 @@ impl SpectranSource {
                             0.0
                         };
                     self.last_read_sample_rate_hz = batch_rate_hz;
+                    self.last_read_first_sample_ns = first_sample_ns;
                 }
                 Ok(buffer.len() - start_len)
             }
@@ -1636,6 +1665,7 @@ impl SpectranSource {
         buffer: &mut Vec<Complex32>,
         max_samples: usize,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         match self.source_type {
             #[cfg(all(
                 feature = "native-sdk",
@@ -1747,6 +1777,45 @@ impl SpectranSource {
     /// spanned.
     pub fn cumulative_drops(&self) -> u64 {
         self.cumulative_drops + self.native_cumulative_drops()
+    }
+
+    /// The device's time, in nanoseconds since the Unix epoch as the stream
+    /// states it, of the first sample that the most recent read returned. A
+    /// dual-channel read's two channels share it.
+    ///
+    /// `None` when the most recent read returned no samples (it returned
+    /// `Ok(0)`, failed or timed out), before any read, after
+    /// [`Self::stop_streaming`] or an HTTP reconnect and, on the native SDK,
+    /// after a retune or span change, until the next read that returns
+    /// samples. Also `None` on the file backend, and where the device stated
+    /// no valid time for the packet holding that sample. A sample inside a
+    /// packet is dated from the packet's start and sample rate, so it also has
+    /// no time where the packet stated no usable rate; a packet's first sample
+    /// needs none.
+    ///
+    /// It is the device's clock, not UTC. Whether that clock is disciplined
+    /// (GPS) is a separate question, answered by the device's `clock_source`
+    /// and `gps_mode` settings. The HTTP server prints `startTime` to the
+    /// microsecond; where a header also states the time of day
+    /// (`startTimeDay`, nanosecond digits on live hardware) that finer value
+    /// is used ([`crate::http_streaming::PacketMetadata::start_time_ns`]).
+    /// The SDK's `double` seconds are quantized near 240 ns at present-day
+    /// values. Nanosecond units are not nanosecond accuracy.
+    ///
+    /// Unlike [`Self::last_timestamp_ns`], which describes the last packet
+    /// received, this follows samples held over from one read to the next.
+    ///
+    /// The native SDK path is Hardware-unverified.
+    pub fn last_read_first_sample_ns(&self) -> Option<i64> {
+        #[cfg(all(
+            feature = "native-sdk",
+            any(target_os = "windows", target_os = "linux"),
+            target_pointer_width = "64"
+        ))]
+        if let Some(source) = &self.native_source {
+            return source.last_read_first_sample_ns();
+        }
+        self.last_read_first_sample_ns
     }
 
     /// Return the hardware timestamp of the last received block (in nanoseconds).
@@ -1891,6 +1960,7 @@ impl SpectranSource {
                     task.abort();
                 }
                 self.http_receiver = None;
+                self.last_read_first_sample_ns = None;
                 // The next `start_streaming` publishes fresh state; a
                 // stale handle here would let retunes made while stopped
                 // reach a task that no longer exists.
@@ -3166,6 +3236,8 @@ mod tests {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
             #[cfg(all(
@@ -3262,6 +3334,8 @@ mod tests {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
             #[cfg(all(
@@ -3310,6 +3384,8 @@ mod tests {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
             #[cfg(all(
@@ -3360,6 +3436,8 @@ mod tests {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
             #[cfg(all(
@@ -3574,6 +3652,8 @@ mod tests {
             sample_buffer_freq_hz: 0.0,
             sample_buffer_rate_hz: 0.0,
             sample_buffer_after_gap: false,
+            sample_clock: SampleClock::default(),
+            last_read_first_sample_ns: None,
             last_read_frequency_hz: 0.0,
             last_read_sample_rate_hz: 0.0,
             #[cfg(all(
@@ -3891,6 +3971,148 @@ mod tests {
             !source.take_overrun(),
             "take_overrun must clear the flag after reading it"
         );
+    }
+
+    const T0: i64 = 1_800_000_000_000_000_000;
+
+    /// An HTTP source with `(samples, after a gap, start, center, rate)`
+    /// packets queued and the stream then closed.
+    async fn timed_source(packets: &[(usize, bool, i64, f64, f64)]) -> SpectranSource {
+        let (tx, rx) = tokio::sync::mpsc::channel(packets.len());
+        for &(samples, gap, ts_ns, freq_hz, rate_hz) in packets {
+            let samples = vec![Complex32::new(1.0, 0.0); samples];
+            tx.send((samples, gap, 0, ts_ns, freq_hz, rate_hz))
+                .await
+                .expect("channel open");
+        }
+        http_test_source(rx)
+    }
+
+    /// Read up to `max` samples; the count and the first sample's time.
+    async fn timed_read(source: &mut SpectranSource, max: usize) -> (usize, Option<i64>) {
+        let mut buffer = Vec::new();
+        let count = source.read_samples(&mut buffer, max).await.expect("reads");
+        (count, source.last_read_first_sample_ns())
+    }
+
+    #[tokio::test]
+    async fn a_read_is_dated_from_the_leftover_it_begins_in() {
+        // The second packet starts 2 us late: not contiguous.
+        let mut source = timed_source(&[
+            (10, false, T0, 915e6, 1e6),
+            (10, false, T0 + 12_000, 915e6, 1e6),
+            (10, false, T0 + 22_000, 915e6, 1e6),
+        ])
+        .await;
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0)));
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0 + 4_000)));
+        // Two samples of the first packet and two of the second.
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0 + 8_000)));
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0 + 14_000)));
+        // Spans into the third; the packet received last starts later.
+        assert_eq!(timed_read(&mut source, 6).await, (6, Some(T0 + 18_000)));
+        assert_eq!(source.last_timestamp_ns(), T0 + 22_000);
+        assert_eq!(timed_read(&mut source, 20).await, (8, Some(T0 + 24_000)));
+        // A read that fails returns nothing, so no time describes it.
+        assert!(source.read_samples(&mut Vec::new(), 1).await.is_err());
+        assert_eq!(source.last_read_first_sample_ns(), None);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_returns_no_samples_has_no_time() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send((vec![Complex32::new(1.0, 0.0); 10], false, 0, T0, 915e6, 1e6))
+            .await
+            .expect("channel open");
+        let mut source = http_test_source(rx);
+        let mut buffer = Vec::new();
+
+        // Nothing asked for.
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0)));
+        assert_eq!(timed_read(&mut source, 0).await, (0, None));
+
+        // A timeout: the stream is open and nothing more arrives.
+        assert_eq!(timed_read(&mut source, 6).await, (6, Some(T0 + 4_000)));
+        let timed_out = source
+            .read_samples_deadline(&mut buffer, 1, Duration::from_millis(1))
+            .await;
+        assert!(matches!(timed_out, Err(Error::Io(_))), "{timed_out:?}");
+        assert_eq!(source.last_read_first_sample_ns(), None);
+
+        // A dual read, which HTTP refuses.
+        source.last_read_first_sample_ns = Some(T0);
+        let (mut rx1, mut rx2) = (Vec::new(), Vec::new());
+        assert!(
+            source
+                .read_samples_dual(&mut rx1, &mut rx2, 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        source.last_read_first_sample_ns = Some(T0);
+        assert!(
+            source
+                .read_samples_dual_deadline(&mut rx1, &mut rx2, 1, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn a_stop_or_a_reconnect_forgets_the_reads_time() {
+        let mut source = timed_source(&[(4, false, T0, 915e6, 1e6)]).await;
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0)));
+        source.stop_streaming().await.expect("stops");
+        assert_eq!(source.last_read_first_sample_ns(), None);
+
+        // No reader task, so a start reconnects. The address is refused
+        // before anything is sent.
+        let mut source = timed_source(&[(4, false, T0, 915e6, 1e6)]).await;
+        assert_eq!(timed_read(&mut source, 4).await, (4, Some(T0)));
+        source.config.http_base_url = Some("not a url".to_string());
+        assert!(source.start_streaming().await.is_err());
+        assert_eq!(source.last_read_first_sample_ns(), None);
+    }
+
+    #[tokio::test]
+    async fn a_packet_stashed_after_a_gap_or_retune_keeps_its_time() {
+        let mut source = timed_source(&[
+            (4, false, T0, 915e6, 1e6),
+            (4, true, T0 + 1_000_000, 915e6, 1e6),
+            // A rate change, then a frequency change.
+            (4, false, T0 + 2_000_000, 915e6, 2e6),
+            (4, false, T0 + 3_000_000, 2_400e6, 2e6),
+        ])
+        .await;
+        assert_eq!(timed_read(&mut source, 100).await, (4, Some(T0)));
+        assert_eq!(timed_read(&mut source, 3).await, (3, Some(T0 + 1_000_000)));
+        assert!(source.take_overrun());
+        assert_eq!(
+            timed_read(&mut source, 100).await,
+            (1, Some(T0 + 1_003_000))
+        );
+        assert_eq!(timed_read(&mut source, 1).await, (1, Some(T0 + 2_000_000)));
+        assert_eq!(
+            timed_read(&mut source, 100).await,
+            (3, Some(T0 + 2_000_500))
+        );
+        assert_eq!(
+            timed_read(&mut source, 100).await,
+            (4, Some(T0 + 3_000_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sample_from_an_untimed_packet_has_no_time() {
+        let mut source =
+            timed_source(&[(4, false, 0, 915e6, 1e6), (4, false, T0, 915e6, 1e6)]).await;
+        assert_eq!(timed_read(&mut source, 2).await, (2, None));
+        // Begins untimed and runs into a timed packet.
+        assert_eq!(timed_read(&mut source, 4).await, (4, None));
+        assert_eq!(timed_read(&mut source, 4).await, (2, Some(T0 + 2_000)));
     }
 
     #[tokio::test]
