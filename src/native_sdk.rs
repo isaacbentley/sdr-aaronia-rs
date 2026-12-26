@@ -2852,6 +2852,7 @@ impl NativeSdkSource {
             self.sample_buffer.clear();
             self.dual_sample_buffer.clear();
             self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
             Ok(applied)
         }
     }
@@ -3203,6 +3204,7 @@ impl NativeSdkSource {
             self.sample_buffer.clear();
             self.dual_sample_buffer.clear();
             self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
             info!("IQ Receiver configuration completed");
             Ok(())
         }
@@ -3389,11 +3391,13 @@ impl NativeSdkSource {
     }
 
     /// The device's time, in nanoseconds since the Unix epoch as the stream
-    /// states it, of the first sample that the most recent read which
-    /// returned samples gave back; the two channels of a dual read share it.
-    /// `None` before any such read, after [`Self::stop_streaming`], and where
-    /// the packet holding that sample stated no valid time (or, for a sample
-    /// that is not the packet's first, no usable sample rate).
+    /// states it, of the first sample that the most recent read returned; the
+    /// two channels of a dual read share it. `None` when that read returned no
+    /// samples (it returned `Ok(0)`, failed or timed out), before any read,
+    /// after [`Self::stop_streaming`], a retune or a span change until the
+    /// next read that returns samples, and where the packet holding that
+    /// sample stated no valid time (or, for a sample that is not the packet's
+    /// first, no usable sample rate).
     ///
     /// It is the device's clock as the stream states it, not UTC; see
     /// `SpectranSource::last_read_first_sample_ns`.
@@ -3667,6 +3671,7 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let mut span = ReadGeometry::Open;
         let mut first_ns = None;
         let count = unsafe {
@@ -3697,6 +3702,7 @@ impl NativeSdkSource {
         max_samples: usize,
         deadline: std::time::Instant,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let start_len = buffer.len();
         let mut span = ReadGeometry::Open;
         let mut first_ns = None;
@@ -4030,6 +4036,9 @@ impl NativeSdkSource {
                     samples_read += added_to_caller;
                     remaining -= added_to_caller;
                     // The carry was empty, so this packet is the clock's next.
+                    // A start that is not representable becomes 0 here, and
+                    // `push` takes any start of 0 or less as no time, so no
+                    // packet is dated 1970.
                     self.sample_clock.push(
                         crate::utils::epoch_seconds_to_nanos(packet.start_time).unwrap_or(0),
                         packet.step_frequency,
@@ -4127,6 +4136,7 @@ impl NativeSdkSource {
         max_samples: usize,
         poll_budget: std::time::Duration,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let mut span = ReadGeometry::Open;
         let mut first_ns = None;
         let count = unsafe {
@@ -4158,6 +4168,7 @@ impl NativeSdkSource {
         max_samples: usize,
         deadline: std::time::Instant,
     ) -> Result<usize> {
+        self.last_read_first_sample_ns = None;
         let start_len = rx1.len();
         let mut span = ReadGeometry::Open;
         let mut first_ns = None;
@@ -4422,6 +4433,9 @@ impl NativeSdkSource {
                     pairs_read += added_to_caller;
                     remaining -= added_to_caller;
                     // The carry was empty, so this packet is the clock's next.
+                    // A start that is not representable becomes 0 here, and
+                    // `push` takes any start of 0 or less as no time, so no
+                    // packet is dated 1970.
                     self.sample_clock.push(
                         crate::utils::epoch_seconds_to_nanos(packet.start_time).unwrap_or(0),
                         packet.step_frequency,

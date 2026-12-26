@@ -8,9 +8,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- `SpectranSource::last_read_first_sample_ns` and `NativeSdkSource::last_read_first_sample_ns`: the device's time of the first sample that the most recent read returned, kept through samples held over between reads, gaps and rate changes. It is the device's clock as the stream states it, not UTC. `last_timestamp_ns` is unchanged.
+- `SpectranSource::last_read_first_sample_ns` and `NativeSdkSource::last_read_first_sample_ns`: the device's time of the first sample that the most recent read returned, kept through samples held over between reads, gaps and rate changes; `None` when that read returned no samples, and after a stop, an HTTP reconnect, or a native retune or span change until the next read that does. It is the device's clock as the stream states it, not UTC. `last_timestamp_ns` keeps its meaning, the last packet received; on HTTP it now has the resolution of `PacketMetadata::start_time_ns`.
 
-- `PacketMetadata::start_time_ns`: a packet's start at the finest resolution its header states. A live SpectranV6 prints `startTime` to the microsecond and also states the time of day (`startTimeDay`) with nanosecond digits; where the two are the same instant, the finer one dates the packet, and so `last_read_first_sample_ns` and `last_timestamp_ns` on the HTTP backend. A `startTimeDay` that is not the start's time of day (the vendor's example shows an integer) is not used.
+- `PacketMetadata::start_time_ns`: a packet's start at the finest resolution its header states. A live SpectranV6 prints `startTime` to the microsecond and also states the time of day (`startTimeDay`) with nanosecond digits; where the two are the same instant, the finer one dates the packet, and so `last_read_first_sample_ns` and `last_timestamp_ns` on the HTTP backend. A `startTimeDay` that is not the start's time of day, or is a whole number (the vendor's example shows an integer), is not used.
 
 Tests used synthetic packets and the mock SDK. The native SDK path is Hardware-unverified.
 

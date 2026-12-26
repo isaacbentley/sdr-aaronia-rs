@@ -783,7 +783,6 @@ fn a_dual_deadline_read_stops_at_a_retune() {
 /// paths. The starts are exact in `double` seconds.
 #[test]
 fn a_read_is_dated_by_its_first_sample() {
-    const T0: i64 = 1_800_000_000_000_000_000;
     for stride in [2, 4] {
         let _guard = reset(&[]);
         let mut source = source(true, true);
@@ -815,6 +814,114 @@ fn a_read_is_dated_by_its_first_sample() {
             assert_eq!(n, count);
             assert_eq!(source.last_read_first_sample_ns(), Some(first_ns));
         }
+    }
+}
+
+const T0: i64 = 1_800_000_000_000_000_000;
+
+/// Eight samples (or pairs) starting `T0`, exact in `double` seconds.
+fn timed_packet(stride: i64) -> FakePacket {
+    FakePacket {
+        times: (1_800_000_000.0, 1_800_000_000.0),
+        ..FakePacket::iq(915e6, 1e6, stride, 8, 1.0)
+    }
+}
+
+/// One read of up to `max` through the poll-budget entry point of the path
+/// `stride` selects, with nothing to wait for.
+fn read_within(source: &mut NativeSdkSource, stride: i64, max: usize) -> Result<usize> {
+    let (mut rx1, mut rx2) = (Vec::new(), Vec::new());
+    unsafe {
+        if stride == 2 {
+            source.read_samples_within(&mut rx1, max, std::time::Duration::ZERO)
+        } else {
+            source.read_samples_dual_within(&mut rx1, &mut rx2, max, std::time::Duration::ZERO)
+        }
+    }
+}
+
+/// The same through the deadline entry point.
+fn read_until(source: &mut NativeSdkSource, stride: i64, max: usize) -> Result<usize> {
+    let (mut rx1, mut rx2) = (Vec::new(), Vec::new());
+    let deadline = std::time::Instant::now();
+    unsafe {
+        if stride == 2 {
+            source.read_samples_until(&mut rx1, max, deadline)
+        } else {
+            source.read_samples_dual_until(&mut rx1, &mut rx2, max, deadline)
+        }
+    }
+}
+
+#[test]
+fn a_poll_budget_read_is_dated_and_an_empty_one_is_not() {
+    for stride in [2, 4] {
+        let _guard = reset(&[]);
+        let mut source = source(true, true);
+        queue(timed_packet(stride));
+        assert_eq!(read_within(&mut source, stride, 3).unwrap(), 3);
+        assert_eq!(source.last_read_first_sample_ns(), Some(T0));
+        assert_eq!(read_within(&mut source, stride, 5).unwrap(), 5);
+        assert_eq!(source.last_read_first_sample_ns(), Some(T0 + 3_000));
+
+        // Nothing queued: `Ok(0)`, with no time.
+        assert_eq!(read_within(&mut source, stride, 8).unwrap(), 0);
+        assert_eq!(source.last_read_first_sample_ns(), None);
+
+        // Nothing queued by the deadline: a timeout, with no time.
+        queue(timed_packet(stride));
+        assert_eq!(read_until(&mut source, stride, 8).unwrap(), 8);
+        assert_eq!(source.last_read_first_sample_ns(), Some(T0));
+        assert!(read_until(&mut source, stride, 8).is_err());
+        assert_eq!(source.last_read_first_sample_ns(), None);
+
+        // A read that fails: the other path on this stream.
+        queue(timed_packet(stride));
+        assert_eq!(read_within(&mut source, stride, 3).unwrap(), 3);
+        assert!(source.last_read_first_sample_ns().is_some());
+        let other = 6 - stride;
+        assert!(read_within(&mut source, other, 1).is_err());
+        // The refusal was of the other entry point, which also began a read.
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        assert_eq!(read_within(&mut source, stride, 1).unwrap(), 1);
+        assert!(read_until(&mut source, other, 1).is_err());
+        assert_eq!(source.last_read_first_sample_ns(), None);
+    }
+}
+
+#[test]
+fn a_stop_retune_or_span_change_forgets_the_reads_time() {
+    for stride in [2, 4] {
+        let _guard = reset(&[]);
+        CONFIG_AVAILABLE.set(true);
+        let mut source = source(true, true);
+        // A packet with a carried tail, read once.
+        let dated_read = |source: &mut NativeSdkSource| {
+            queue(timed_packet(stride));
+            assert_eq!(read_within(source, stride, 3).unwrap(), 3);
+            assert_eq!(source.last_read_first_sample_ns(), Some(T0));
+        };
+        // The tail went with the change: nothing to read, and no time until
+        // a read returns samples again.
+        let undated_until_the_next_samples = |source: &mut NativeSdkSource| {
+            assert_eq!(source.last_read_first_sample_ns(), None);
+            assert_eq!(read_within(source, stride, 8).unwrap(), 0);
+            assert_eq!(source.last_read_first_sample_ns(), None);
+        };
+
+        dated_read(&mut source);
+        unsafe { source.configure_iq_receiver(100e6, 1e6, -20.0, None) }.unwrap();
+        undated_until_the_next_samples(&mut source);
+
+        dated_read(&mut source);
+        unsafe { source.set_rf_span_hz(31e6) }.unwrap();
+        undated_until_the_next_samples(&mut source);
+
+        dated_read(&mut source);
+        unsafe { source.stop_streaming() }.unwrap();
+        assert_eq!(source.last_read_first_sample_ns(), None);
+        assert!(read_within(&mut source, stride, 8).is_err());
+        assert_eq!(source.last_read_first_sample_ns(), None);
     }
 }
 

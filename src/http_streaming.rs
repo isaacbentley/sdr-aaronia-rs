@@ -366,12 +366,14 @@ pub struct StreamingSdrConfig {
 /// instant's time of day with nanosecond digits. The vendor's own example
 /// shows an integer there (`17372`), so the finer value is used only where it
 /// is the coarse one's time of day: within [`DAY_TIME_AGREES_NS`], on the
-/// coarse time's own day or a neighbouring one (a time printed to the
-/// microsecond can round across midnight).
+/// coarse time's own day or a neighboring one (a time printed to the
+/// microsecond can round across midnight). A whole number is never used: it
+/// adds no digits to the coarse time, and one that is a day number (that
+/// example) can lie this close to the time of day once a day.
 fn refined_by_time_of_day(coarse_ns: i64, day_s: Option<f64>) -> Option<i64> {
     const DAY_NS: i64 = 86_400_000_000_000;
     // One second past the day's length, for a leap second.
-    let day_s = day_s.filter(|s| s.is_finite() && (0.0..86_401.0).contains(s))?;
+    let day_s = day_s.filter(|s| (0.0..86_401.0).contains(s) && s.fract() != 0.0)?;
     // At most 8.64e13: a whole number of nanoseconds that an `f64` holds exactly.
     let of_day_ns = (day_s * 1e9).round() as i64;
     let midnight_ns = coarse_ns.div_euclid(DAY_NS).checked_mul(DAY_NS)?;
@@ -389,9 +391,9 @@ const DAY_TIME_AGREES_NS: i64 = 2_500;
 impl PacketMetadata {
     /// The packet's start, nanoseconds since the Unix epoch, at the finest
     /// resolution the header states: `startTime`, refined by `startTimeDay`
-    /// where that is the same instant's time of day (nanosecond digits on
-    /// live SpectranV6 hardware). `None` where `startTime` is not a
-    /// representable time.
+    /// where that is the same instant's time of day with a fraction
+    /// (nanosecond digits on live SpectranV6 hardware). `None` where
+    /// `startTime` is not a representable time.
     ///
     /// Resolution is not accuracy: it is the device's clock as the stream
     /// states it.
@@ -3001,6 +3003,17 @@ mod tests {
             refined_by_time_of_day(-DAY_NS + 5_000_000, Some(0.005_000_100)),
             Some(-DAY_NS + 5_000_100)
         );
+    }
+
+    #[test]
+    fn a_whole_number_of_seconds_never_moves_the_start() {
+        // 81613 is this start's seconds of day, 2 us from it: inside the
+        // agreement, but with no digits to add.
+        let header = r#"{"startTime":1783032013.000002,"endTime":1783032013.001069,"startTimeDay":81613,"endTimeDay":81613,"startFrequency":175423838.71,"endFrequency":224575838.71,"sampleFrequency":61439951.213,"minPower":-2,"maxPower":2,"sampleSize":2,"sampleDepth":1,"payload":"iq","unit":"volt","scale":16384,"samples":2}"#;
+        let metadata: PacketMetadata = serde_json::from_str(header).unwrap();
+        assert_eq!(metadata.start_time_day, Some(81613.0));
+        let coarse = crate::utils::epoch_seconds_to_nanos(metadata.start_time);
+        assert_eq!(metadata.start_time_ns(), coarse);
     }
 
     #[test]

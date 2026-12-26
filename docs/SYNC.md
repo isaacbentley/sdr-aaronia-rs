@@ -70,7 +70,8 @@ between them is measured rather than commanded.
    not controlled and does not need to be.
 
 3. **Timestamp everything.** Each packet carries device time.
-   `last_read_first_sample_ns()` dates the first sample of the latest read,
+   `last_read_first_sample_ns()` dates the first sample of the most recent
+   read (`None` when that read returned no samples),
    `last_timestamp_ns()` reports the most recent packet, and every
    SoapySDR buffer comes back flagged `SOAPY_SDR_HAS_TIME`.
 
@@ -102,8 +103,8 @@ on the correlation, and use the timestamps to get there.
 
 On the HTTP stream a live SpectranV6 also states each packet's time of
 day with nanosecond digits (`startTimeDay`), finer than the microsecond
-that `startTime` is printed to. `last_read_first_sample_ns` uses it where
-the two are the same instant.
+that `startTime` is printed to. `last_read_first_sample_ns` and, on HTTP,
+`last_timestamp_ns` use it where the two are the same instant.
 
 The per-packet stream timestamps are the better of the two clocks for
 this. GPS time is for disciplining and for wall-clock labelling.

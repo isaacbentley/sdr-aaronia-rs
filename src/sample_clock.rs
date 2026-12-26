@@ -167,6 +167,55 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_without_a_valid_start_is_never_dated_1970() {
+        // As both native read paths hand a packet's start to `push`.
+        for start_s in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let mut clock = SampleClock::default();
+            let start_ns = crate::utils::epoch_seconds_to_nanos(start_s).unwrap_or(0);
+            clock.push(start_ns, 1e6, 2);
+            assert_eq!(clock.next_sample_ns(), None, "{start_s}");
+            clock.advance(1);
+            assert_eq!(clock.next_sample_ns(), None, "{start_s}");
+        }
+    }
+
+    #[test]
+    fn a_packet_without_samples_does_not_date_the_next_read() {
+        let mut clock = SampleClock::default();
+        clock.push(T0 - 1_000_000, 1e6, 0);
+        assert_eq!(clock.next_sample_ns(), None);
+        clock.push(T0, 1e6, 2);
+        assert_eq!(clock.next_sample_ns(), Some(T0));
+    }
+
+    #[test]
+    fn clear_forgets_every_held_packet() {
+        let mut clock = SampleClock::default();
+        clock.push(T0, 1e6, 4);
+        clock.push(T0 + 4_000, 1e6, 4);
+        clock.advance(1);
+        clock.clear();
+        assert_eq!(clock.next_sample_ns(), None);
+        clock.push(T0 + 100_000, 1e6, 4);
+        assert_eq!(clock.next_sample_ns(), Some(T0 + 100_000));
+    }
+
+    #[test]
+    fn an_extreme_rate_saturates_without_panicking() {
+        let mut clock = SampleClock::default();
+        // Each sample is longer than any representable time, then shorter
+        // than a nanosecond.
+        clock.push(T0, f64::MIN_POSITIVE, 3);
+        clock.push(T0 + 5_000, f64::MAX, 3);
+        clock.advance(1);
+        assert_eq!(clock.next_sample_ns(), None);
+        clock.advance(3);
+        assert_eq!(clock.next_sample_ns(), Some(T0 + 5_000));
+        clock.advance(usize::MAX);
+        assert_eq!(clock.next_sample_ns(), None);
+    }
+
+    #[test]
     fn no_drift_over_ten_million_samples_in_odd_reads() {
         const TOTAL: u64 = 10_000_000;
         let mut clock = SampleClock::default();
