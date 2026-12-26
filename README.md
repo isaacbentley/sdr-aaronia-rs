@@ -252,7 +252,7 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros"] }
 # sdr-aaronia-rs = { version = "0.16", default-features = false, features = ["http", "file"] }
 ```
 
-HTTP reads use one timeout budget for the entire requested block and return partial data at a timeout, frequency change, sample-rate change, or detected gap; native-SDK reads likewise stop at a timeout or a change of packet geometry (centre, span or rate). `capture_frequency_hz()` and `capture_sample_rate_hz()` describe the returned samples even when newer packets are queued. File tuning setters preserve the recording's metadata. `last_read_first_sample_ns()` is the device's time of the first sample the most recent read returned (not UTC; `None` when that read returned no samples, on files, and where the stream states no valid time), whereas `last_timestamp_ns()` describes the last packet received.
+HTTP reads use one timeout budget for the entire requested block and return partial data at a timeout, frequency change, sample-rate change, or detected gap; native-SDK reads likewise stop at a timeout or a change of packet geometry (center, span or rate). `capture_frequency_hz()` and `capture_sample_rate_hz()` describe the returned samples even when newer packets are queued. File tuning setters preserve the recording's metadata. `last_read_first_sample_ns()` is the device's time of the first sample the most recent read returned (not UTC; `None` when that read returned no samples, on files, and where the stream states no valid time), whereas `last_timestamp_ns()` describes the last packet received.
 
 ## Quickstart
 

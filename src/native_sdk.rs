@@ -2828,11 +2828,27 @@ impl NativeSdkSource {
             )?;
             let info = self.client.get_config_info(device, &mut span)?;
             crate::stream_geometry::validate_eco_span(hz, info.min_value, info.max_value)?;
-            if trx {
+            // What is only read comes first, so that a failed read drops
+            // nothing.
+            let demod_center = if trx {
                 let mut demod =
                     self.client
                         .find_config(device, &mut root, "main/demodcenterfreq")?;
-                let center = self.client.get_config_float(device, &mut demod)?;
+                Some(self.client.get_config_float(device, &mut demod)?)
+            } else {
+                None
+            };
+            // From here the device is written to. Forget the samples carried
+            // from before, and the time of the last read, first: a write that
+            // fails part way leaves the device on another span all the same.
+            // (A call below that fails before its own first write drops them
+            // too: a few samples lost, never samples of the old span handed
+            // back.)
+            self.sample_buffer.clear();
+            self.dual_sample_buffer.clear();
+            self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
+            if let Some(center) = demod_center {
                 settings::set_transceiver_span(&self.client, device, &mut root, hz)?;
                 self.instrument.receiver_offset_hz = Some(settings::tune_rf_center(
                     &self.client,
@@ -2849,10 +2865,6 @@ impl NativeSdkSource {
                     "requested demodulator span {hz}, device applied {applied}"
                 )));
             }
-            self.sample_buffer.clear();
-            self.dual_sample_buffer.clear();
-            self.sample_clock.clear();
-            self.last_read_first_sample_ns = None;
             Ok(applied)
         }
     }
@@ -3067,6 +3079,15 @@ impl NativeSdkSource {
             } else {
                 None
             };
+            // From here the device is written to. Drop the samples carried
+            // from before this reconfiguration, and the time of the last read,
+            // first: the next read must not hand back samples of the previous
+            // frequency or rate, also when a later write fails and the device
+            // is left part way.
+            self.sample_buffer.clear();
+            self.dual_sample_buffer.clear();
+            self.sample_clock.clear();
+            self.last_read_first_sample_ns = None;
             if trx {
                 if !self.stream_active {
                     // An explicit RX transceiver open must not energize the TX port.
@@ -3198,13 +3219,6 @@ impl NativeSdkSource {
                     decimation_index(factor)? as i64,
                 )?;
             }
-            // Drop any carried-over samples from before this reconfiguration/retune
-            // so the next read does not hand back stale samples from the previous
-            // frequency or sample rate.
-            self.sample_buffer.clear();
-            self.dual_sample_buffer.clear();
-            self.sample_clock.clear();
-            self.last_read_first_sample_ns = None;
             info!("IQ Receiver configuration completed");
             Ok(())
         }
